@@ -1513,9 +1513,10 @@ async function processImageWithPreset(blob, preset) {
   const mimeType = blob.type === 'image/png' ? 'image/png' : 'image/jpeg';
   const quality  = mimeType === 'image/jpeg' ? 0.95 : undefined;
 
-  return new Promise((resolve, reject) => {
+  const out = await new Promise((resolve, reject) => {
     canvas.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), mimeType, quality);
   });
+  return setDpi300(out);
 }
 
 // Sniff magic bytes — URL extensions and server content-types are unreliable.
@@ -1536,27 +1537,176 @@ async function sniffImageType(blob) {
   return null;
 }
 
+const asciiAt = (b, s, e) => String.fromCharCode(...b.subarray(s, e));
+
+// Returns { space, desc } from an ICC profile, e.g. { space: 'RGB', desc: 'Adobe RGB (1998)' }
+function readIccProfile(icc) {
+  try {
+    const dv    = new DataView(icc.buffer, icc.byteOffset, icc.byteLength);
+    const space = asciiAt(icc, 16, 20).trim();
+    let desc = '';
+    const count = dv.getUint32(128);
+    for (let i = 0; i < count; i++) {
+      const t = 132 + i * 12;
+      if (asciiAt(icc, t, t + 4) !== 'desc') continue;
+      const off  = dv.getUint32(t + 4);
+      const kind = asciiAt(icc, off, off + 4);
+      if (kind === 'desc') {
+        desc = asciiAt(icc, off + 12, off + 12 + dv.getUint32(off + 8)).replace(/\0[\s\S]*$/, '');
+      } else if (kind === 'mluc') {
+        const len = dv.getUint32(off + 20), start = off + dv.getUint32(off + 24);
+        for (let j = 0; j < len; j += 2) desc += String.fromCharCode(dv.getUint16(start + j));
+      }
+    }
+    return { space, desc: desc.trim() };
+  } catch {
+    return { space: '', desc: '' };
+  }
+}
+
+const isSrgbProfile = desc => /srgb|iec\s*61966-2/i.test(desc) || desc === 'c2';
+
+// Returns a label like "CMYK" or "Adobe RGB (1998)" when the file needs converting to sRGB, else null.
+async function nonSrgbColorLabel(blob, type) {
+  const b = new Uint8Array(await blob.arrayBuffer());
+
+  if (type === 'jpeg') {
+    let i = 2, components = 3;
+    const iccParts = [];
+    while (i + 4 <= b.length && b[i] === 0xFF) {
+      const m = b[i + 1];
+      if (m === 0xFF) { i++; continue; }
+      if (m === 0xDA || m === 0xD9) break;
+      const len = (b[i + 2] << 8) | b[i + 3];
+      const seg = b.subarray(i + 4, i + 2 + len);
+      if (m === 0xE2 && asciiAt(seg, 0, 11) === 'ICC_PROFILE') iccParts.push({ n: seg[12], data: seg.subarray(14) });
+      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) components = seg[5];
+      i += 2 + len;
+    }
+    if (components === 4) return 'CMYK';
+    if (!iccParts.length) return null;
+    iccParts.sort((a, z) => a.n - z.n);
+    const icc = new Uint8Array(iccParts.reduce((s, p) => s + p.data.length, 0));
+    let o = 0;
+    for (const p of iccParts) { icc.set(p.data, o); o += p.data.length; }
+    const { space, desc } = readIccProfile(icc);
+    if (space === 'CMYK') return 'CMYK';
+    if (space !== 'RGB' || isSrgbProfile(desc)) return null;
+    return desc || 'non-sRGB profile';
+  }
+
+  if (type === 'png') {
+    for (let i = 8; i + 8 <= b.length; ) {
+      const len  = new DataView(b.buffer).getUint32(i);
+      const kind = asciiAt(b, i + 4, i + 8);
+      if (kind === 'sRGB' || kind === 'IDAT') return null;
+      if (kind === 'iCCP') {
+        const data = b.subarray(i + 8, i + 8 + len);
+        const nul  = data.indexOf(0);
+        const icc  = new Uint8Array(await new Response(
+          new Blob([data.subarray(nul + 2)]).stream().pipeThrough(new DecompressionStream('deflate'))
+        ).arrayBuffer());
+        const { space, desc } = readIccProfile(icc);
+        if (space !== 'RGB' || isSrgbProfile(desc)) return null;
+        return desc || 'non-sRGB profile';
+      }
+      i += 12 + len;
+    }
+  }
+  return null;
+}
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (const x of bytes) c = CRC_TABLE[(c ^ x) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+// Browsers drop resolution metadata when re-encoding, so stamp 300 DPI on anything we re-save.
+async function setDpi300(blob) {
+  const b = new Uint8Array(await blob.arrayBuffer());
+
+  if (b[0] === 0xFF && b[1] === 0xD8) {
+    if (b[2] === 0xFF && b[3] === 0xE0 && asciiAt(b, 6, 11) === 'JFIF\0') {
+      b[13] = 1;
+      b[14] = 300 >> 8; b[15] = 300 & 0xFF;
+      b[16] = 300 >> 8; b[17] = 300 & 0xFF;
+      return new Blob([b], { type: 'image/jpeg' });
+    }
+    const app0 = new Uint8Array([0xFF, 0xE0, 0, 16, 0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 1, 300 >> 8, 300 & 0xFF, 300 >> 8, 300 & 0xFF, 0, 0]);
+    return new Blob([b.subarray(0, 2), app0, b.subarray(2)], { type: 'image/jpeg' });
+  }
+
+  if (b[0] === 0x89 && asciiAt(b, 1, 4) === 'PNG') {
+    const ppm   = Math.round(300 / 0.0254);
+    const chunk = new Uint8Array(21);
+    const dv    = new DataView(chunk.buffer);
+    dv.setUint32(0, 9);
+    chunk.set([0x70, 0x48, 0x59, 0x73], 4); // "pHYs"
+    dv.setUint32(8, ppm);
+    dv.setUint32(12, ppm);
+    chunk[16] = 1; // unit: metre
+    dv.setUint32(17, crc32(chunk.subarray(4, 17)));
+    const parts = [b.subarray(0, 8)];
+    for (let i = 8; i + 8 <= b.length; ) {
+      const len  = new DataView(b.buffer).getUint32(i);
+      const kind = asciiAt(b, i + 4, i + 8);
+      if (kind !== 'pHYs') parts.push(b.subarray(i, i + 12 + len));
+      if (kind === 'IHDR') parts.push(chunk);
+      i += 12 + len;
+    }
+    return new Blob(parts, { type: 'image/png' });
+  }
+
+  return blob;
+}
+
+// The browser converts embedded colour profiles (incl. CMYK) to sRGB when it draws to a canvas.
+async function reencode(blob, mimeType) {
+  const img    = await blobToImage(blob);
+  const canvas = document.createElement('canvas');
+  canvas.width  = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  if (mimeType === 'image/jpeg') {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  ctx.drawImage(img, 0, 0);
+  const out = await new Promise((resolve, reject) =>
+    canvas.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), mimeType, 0.95));
+  return setDpi300(out);
+}
+
 async function normalizeImage(blob, url) {
   const type = await sniffImageType(blob);
-  if (type === 'jpeg') return { blob, ext: 'jpg' };
-  if (type === 'png')  return { blob, ext: 'png' };
+
+  if (type === 'jpeg' || type === 'png') {
+    const ext   = type === 'jpeg' ? 'jpg' : 'png';
+    const color = await nonSrgbColorLabel(blob, type).catch(() => null);
+    if (!color) return { blob, ext };
+    try {
+      return { blob: await reencode(blob, `image/${type}`), ext, note: `${color} → sRGB` };
+    } catch {
+      return { blob, ext, convertFailed: `${color} to sRGB` };
+    }
+  }
 
   const label = (type || 'unknown format').toUpperCase();
   try {
-    const img    = await blobToImage(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width  = img.naturalWidth;
-    canvas.height = img.naturalHeight;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0);
-    const jpg = await new Promise((resolve, reject) =>
-      canvas.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), 'image/jpeg', 0.95));
-    return { blob: jpg, ext: 'jpg', convertedFrom: label };
+    return { blob: await reencode(blob, 'image/jpeg'), ext: 'jpg', note: `${label} → JPG` };
   } catch {
     const urlExt = (url.match(/\.([a-zA-Z0-9]+)(?:[\?#].*)?$/) || [])[1];
-    return { blob, ext: (type || urlExt || 'bin').toLowerCase(), convertFailed: label };
+    return { blob, ext: (type || urlExt || 'bin').toLowerCase(), convertFailed: `${label} to JPG` };
   }
 }
 
@@ -1634,13 +1784,13 @@ async function downloadSelected() {
       const res = await fetch(f.url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const rawBlob = await res.blob();
-      const { blob: normBlob, ext, convertedFrom, convertFailed } = await normalizeImage(rawBlob, f.url);
+      const { blob: normBlob, ext, note, convertFailed } = await normalizeImage(rawBlob, f.url);
       if (convertFailed) {
         name = `${f.base}.${ext}`;
         zip.file(name, normBlob);
         done++;
         setProgress(done + failed, total);
-        logLine(`⚠ ${name} — couldn't convert ${convertFailed} to JPG, saved original`, 'fail');
+        logLine(`⚠ ${name} — couldn't convert ${convertFailed}, saved original`, 'fail');
         continue;
       }
       const shouldEnhance = preset && enhancedOrders.has(f.orderId);
@@ -1649,7 +1799,7 @@ async function downloadSelected() {
       zip.file(name, finalBlob);
       done++;
       setProgress(done + failed, total);
-      const notes = [convertedFrom && `converted from ${convertedFrom}`, shouldEnhance && 'enhanced'].filter(Boolean);
+      const notes = [note, shouldEnhance && 'enhanced'].filter(Boolean);
       logLine(`✓ ${name}${notes.length ? ` (${notes.join(', ')})` : ''}`, 'ok');
     } catch (e) {
       failed++;
