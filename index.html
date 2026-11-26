@@ -899,13 +899,19 @@ function setStatus(msg, type) {
 // ── VARIANT → SUFFIX ──────────────────────────────────────────────
 function deriveSuffix(variantTitle, options) {
   const haystack = [variantTitle, ...(options || [])].join(' ').toLowerCase();
-  if (/28[""]?\s*x\s*16/.test(haystack))            return 'EXP';
-  if (/28[""]?\s*x\s*14/.test(haystack))            return 'EXT';
-  if (/\bref\b|reflective/.test(haystack))               return 'REF';
-  if (/\bclr\b|clear|stitched clear/.test(haystack))     return 'CLR';
-  if (/\bblk\b|black|stitched black/.test(haystack))     return 'BLK';
-  if (/\buns\b|unstitched|no stitch/.test(haystack))     return 'UNS';
-  return 'UNK';
+
+  let edge = null;
+  if (/\bclr\b|clear|stitched clear/.test(haystack))      edge = 'CLR';
+  else if (/\bblk\b|black|stitched black/.test(haystack)) edge = 'BLK';
+  else if (/\buns\b|unstitched|no stitch/.test(haystack)) edge = 'UNS';
+
+  let size = null;
+  if (/28["”]?\s*x\s*16/.test(haystack))      size = 'EXP';
+  else if (/28["”]?\s*x\s*14/.test(haystack)) size = 'EXT';
+
+  if (size) return edge ? `${size}-${edge}` : size;
+  if (/\bref\b|reflective/.test(haystack)) return 'REF';
+  return edge || 'UNK';
 }
 
 // ── LOAD ORDERS ───────────────────────────────────────────────────
@@ -1070,7 +1076,7 @@ function renderOrders() {
   list.innerHTML = filteredOrders.map(o => {
     const chipsHtml = o.lineItems.map(li => `
       <div class="file-chip" title="${li.variantTitle}">
-        <span class="suffix ${li.suffix}">${li.suffix}</span>
+        <span class="suffix ${li.suffix.split('-')[0]}">${li.suffix}</span>
         ${li.isDbl ? `<span class="suffix" style="background:rgba(63,185,80,0.15);color:#3fb950;">DBL${li.dblIdx}</span>` : ''}
         ${li.variantTitle || 'Print File'}
       </div>
