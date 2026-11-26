@@ -1006,7 +1006,12 @@ async function loadOrders() {
       const dblHaystack = [variantTitle, ...(li.properties || []).map(p => String(p.value || ''))].join(' ').toLowerCase();
       const isDbl = fileUrls.length > 1 && /\bdbl\b|double[- ]?sided|double/i.test(dblHaystack);
 
-      const qty = Math.max(1, parseInt(li.quantity, 10) || 1);
+      // Several different images on one line item usually means one copy of each, so the
+      // quantity is shared out rather than applied to every file (qty 2 + 2 images = no xN).
+      let qty = Math.max(1, parseInt(li.quantity, 10) || 1);
+      if (!isDbl && fileUrls.length > 1) {
+        qty = qty % fileUrls.length === 0 ? qty / fileUrls.length : 1;
+      }
       fileUrls.forEach((fileUrl, urlIdx) => {
         lineItems.push({ fileUrl, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty });
       });
