@@ -804,10 +804,6 @@
         <div id="enhance-indicator">No Enhancement</div>
       </div>
       <div class="toolbar-right">
-        <label class="btn btn-ghost" title="Ask Claude whether each file should print Perceptual (P) or Relative Colorimetric (RC), and add it to the filename" style="cursor:pointer;gap:6px;">
-          <input type="checkbox" id="intent-toggle" onchange="try { localStorage.setItem('pfd_intent', this.checked ? '1' : '') } catch {}">
-          P/RC tag
-        </label>
         <button class="btn btn-ghost" onclick="selectAll()">Select All</button>
         <button class="btn btn-ghost" onclick="selectNone()">Clear</button>
         <button class="btn btn-success" id="download-btn" onclick="downloadSelected()" disabled>
@@ -869,7 +865,6 @@ window.addEventListener('DOMContentLoaded', () => {
   const t = localStorage.getItem('pfd_token');
   if (d) document.getElementById('store-domain').value = d;
   if (t) document.getElementById('api-token').value = t;
-  try { document.getElementById('intent-toggle').checked = !!localStorage.getItem('pfd_intent'); } catch {}
   if (d && t) setStatus('Saved credentials loaded. Click Load to fetch orders.', 'info');
   loadPresetsFromStorage();
   renderPresetSelect();
@@ -1760,17 +1755,31 @@ async function fetchIntents(fileList) {
   logLine(`Asking Claude for rendering intent on ${thumbs.length} thumbnail${thumbs.length !== 1 ? 's' : ''}…`, 'info');
   const results = {};
   const queue = [...thumbs];
+  let notSetUp = false;
+  const giveUp = () => {
+    if (!notSetUp) logLine('P/RC tagging is not set up on the Worker yet — downloading without tags', 'fail');
+    notSetUp = true;
+    queue.length = 0;
+  };
   const worker = async () => {
     while (queue.length) {
       const thumb = queue.shift();
       const orders = [...new Set(fileList.filter(f => f.thumb === thumb).map(f => f.order))].join(', ');
+      let res;
       try {
-        const res = await fetch(`${PROXY_URL}/intent?shop=${encodeURIComponent(domain())}`, {
+        res = await fetch(`${PROXY_URL}/intent?shop=${encodeURIComponent(domain())}`, {
           method: 'POST',
           headers: { 'X-Shopify-Token': token(), 'Content-Type': 'application/json' },
           body: JSON.stringify({ imageUrl: thumb }),
         });
+      } catch {
+        // An older Worker rejects POST at the CORS preflight, which surfaces as a network error
+        giveUp();
+        return;
+      }
+      try {
         const data = await res.json().catch(() => ({}));
+        if (res.status === 501 || (res.ok && !['P', 'RC'].includes(data.intent))) { giveUp(); return; }
         if (!res.ok) throw new Error(data.errors || `HTTP ${res.status}`);
         results[thumb] = data.intent;
         logLine(`${data.intent} for order ${escapeHtml(orders)} — ${escapeHtml(data.reason)}`, 'ok');
@@ -1830,7 +1839,7 @@ async function downloadSelected() {
   btn.disabled    = true;
   btn.textContent = 'Packaging…';
 
-  const intents = document.getElementById('intent-toggle').checked ? await fetchIntents(fileList) : {};
+  const intents = await fetchIntents(fileList);
   for (const f of fileList) {
     if (intents[f.thumb]) f.base += `-${intents[f.thumb]}`;
     if (f.qty > 1) f.base += `-x${f.qty}`;
