@@ -1808,16 +1808,14 @@ async function downloadSelected() {
     const suffixCounters = {};
 
     o.lineItems.forEach(li => {
-      let base;
+      let index = '';
       if (li.isDbl) {
-        base = `${o.number}-${li.suffix}-DBL${li.dblIdx}`;
+        index = `-DBL${li.dblIdx}`;
       } else if (suffixTotals[li.suffix] > 1) {
         suffixCounters[li.suffix] = (suffixCounters[li.suffix] || 0) + 1;
-        base = `${o.number}-${li.suffix}-${suffixCounters[li.suffix]}`;
-      } else {
-        base = `${o.number}-${li.suffix}`;
+        index = `-${suffixCounters[li.suffix]}`;
       }
-      fileList.push({ base, qty: li.qty, thumb: li.thumbUrl, url: li.fileUrl, order: o.number, orderId: o.id });
+      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, thumb: li.thumbUrl, url: li.fileUrl, order: o.number, orderId: o.id });
     });
   }
 
@@ -1842,6 +1840,7 @@ async function downloadSelected() {
   const intents = await fetchIntents(fileList);
   for (const f of fileList) {
     if (intents[f.thumb]) f.base += `-${intents[f.thumb]}`;
+    f.base += f.index;
     if (f.qty > 1) f.base += `-x${f.qty}`;
   }
 
