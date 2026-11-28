@@ -804,6 +804,10 @@
         <div id="enhance-indicator">No Enhancement</div>
       </div>
       <div class="toolbar-right">
+        <label class="btn btn-ghost" title="Ask Claude whether each file should print Perceptual (P) or Relative Colorimetric (RC), and add it to the filename" style="cursor:pointer;gap:6px;">
+          <input type="checkbox" id="intent-toggle" onchange="try { localStorage.setItem('pfd_intent', this.checked ? '1' : '') } catch {}">
+          P/RC tag
+        </label>
         <button class="btn btn-ghost" onclick="selectAll()">Select All</button>
         <button class="btn btn-ghost" onclick="selectNone()">Clear</button>
         <button class="btn btn-success" id="download-btn" onclick="downloadSelected()" disabled>
@@ -865,6 +869,7 @@ window.addEventListener('DOMContentLoaded', () => {
   const t = localStorage.getItem('pfd_token');
   if (d) document.getElementById('store-domain').value = d;
   if (t) document.getElementById('api-token').value = t;
+  try { document.getElementById('intent-toggle').checked = !!localStorage.getItem('pfd_intent'); } catch {}
   if (d && t) setStatus('Saved credentials loaded. Click Load to fetch orders.', 'info');
   loadPresetsFromStorage();
   renderPresetSelect();
@@ -982,9 +987,13 @@ async function loadOrders() {
 
       // Collect ALL unique print file URLs (skip thumbnails).
       const fileUrls = [];
+      let thumbUrl = null;
       for (const p of props) {
         if (typeof p.value !== 'string') continue;
-        if ((p.name || '').toLowerCase().includes('thumb')) continue;
+        if ((p.name || '').toLowerCase().includes('thumb')) {
+          thumbUrl = thumbUrl || (p.value.match(/https:\/\/[^"\s<>]+/i) || [])[0] || null;
+          continue;
+        }
         // Shopify CDN is limited to customer /uploads/ so product photos and preview images aren't picked up
         const hits = [...p.value.matchAll(/(https:\/\/(?:files\.playmatstudio\.com|pub-[a-f0-9]+\.r2\.dev|cdn\.shopify\.com\/s\/files\/[\d\/]+\/uploads)\/[^"\s<>]+)/gi)];
         for (const m of hits) {
@@ -1013,7 +1022,7 @@ async function loadOrders() {
         qty = qty % fileUrls.length === 0 ? qty / fileUrls.length : 1;
       }
       fileUrls.forEach((fileUrl, urlIdx) => {
-        lineItems.push({ fileUrl, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty });
+        lineItems.push({ fileUrl, thumbUrl, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty });
       });
     }
     if (lineItems.length === 0) continue;
@@ -1739,6 +1748,41 @@ function setProgress(done, total) {
   document.getElementById('progress-pct').textContent = pct + '%';
 }
 
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// Asks the Worker (which holds the Claude API key) for P/RC per thumbnail, 4 at a time.
+async function fetchIntents(fileList) {
+  const thumbs = [...new Set(fileList.map(f => f.thumb).filter(Boolean))];
+  const missing = fileList.filter(f => !f.thumb).length;
+  if (missing) logLine(`${missing} file${missing !== 1 ? 's have' : ' has'} no thumbnail — no P/RC tag`, 'fail');
+  if (!thumbs.length) return {};
+
+  logLine(`Asking Claude for rendering intent on ${thumbs.length} thumbnail${thumbs.length !== 1 ? 's' : ''}…`, 'info');
+  const results = {};
+  const queue = [...thumbs];
+  const worker = async () => {
+    while (queue.length) {
+      const thumb = queue.shift();
+      const orders = [...new Set(fileList.filter(f => f.thumb === thumb).map(f => f.order))].join(', ');
+      try {
+        const res = await fetch(`${PROXY_URL}/intent?shop=${encodeURIComponent(domain())}`, {
+          method: 'POST',
+          headers: { 'X-Shopify-Token': token(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ imageUrl: thumb }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.errors || `HTTP ${res.status}`);
+        results[thumb] = data.intent;
+        logLine(`${data.intent} for order ${escapeHtml(orders)} — ${escapeHtml(data.reason)}`, 'ok');
+      } catch (e) {
+        logLine(`P/RC check failed for order ${escapeHtml(orders)} — ${escapeHtml(e.message)}`, 'fail');
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, thumbs.length) }, worker));
+  return results;
+}
+
 async function downloadSelected() {
   const toDownload = filteredOrders.filter(o => selected.has(o.id));
   if (toDownload.length === 0) return;
@@ -1764,8 +1808,7 @@ async function downloadSelected() {
       } else {
         base = `${o.number}-${li.suffix}`;
       }
-      if (li.qty > 1) base += `-x${li.qty}`;
-      fileList.push({ base, url: li.fileUrl, order: o.number, orderId: o.id });
+      fileList.push({ base, qty: li.qty, thumb: li.thumbUrl, url: li.fileUrl, order: o.number, orderId: o.id });
     });
   }
 
@@ -1786,6 +1829,12 @@ async function downloadSelected() {
   const btn = document.getElementById('download-btn');
   btn.disabled    = true;
   btn.textContent = 'Packaging…';
+
+  const intents = document.getElementById('intent-toggle').checked ? await fetchIntents(fileList) : {};
+  for (const f of fileList) {
+    if (intents[f.thumb]) f.base += `-${intents[f.thumb]}`;
+    if (f.qty > 1) f.base += `-x${f.qty}`;
+  }
 
   const zip = new JSZip();
 

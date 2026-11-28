@@ -3,10 +3,11 @@
 //   SHOPIFY_CLIENT_ID, SHOPIFY_CLIENT_SECRET  — from the Shopify Dev Dashboard app
 //   ACCESS_KEY                                 — password the tool sends instead of a shpat_ token
 //   SHOPIFY_SHOP                               — e.g. yourstore.myshopify.com
+//   ANTHROPIC_API_KEY                          — enables the /intent route (P vs RC rendering intent)
 
 const CORS = {
   'Access-Control-Allow-Origin':  '*',
-  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'X-Shopify-Token, Content-Type',
   'Access-Control-Expose-Headers': 'X-Link',
 };
@@ -36,6 +37,73 @@ async function getClientCredentialsToken(env, force = false) {
   // Refresh 5 minutes before Shopify's 24h expiry
   cached = { token: data.access_token, expiresAt: Date.now() + (data.expires_in - 300) * 1000 };
   return cached.token;
+}
+
+// ── RENDERING INTENT (Claude) ─────────────────────────────────────
+const INTENT_PROMPT = `You are a prepress technician deciding the ICC rendering intent for printing a customer's artwork on a cloth playmat with a CMYK inkjet printer. You are shown a thumbnail of the artwork (sRGB).
+
+Choose "P" (Perceptual) when a meaningful part of the image uses colours a CMYK printer cannot reproduce: neon or highly saturated blues, greens, purples, oranges, reds, glowing effects, vivid gradients. Perceptual compresses the whole gamut so those areas keep their detail and gradients don't band or clip, at the cost of slightly duller in-gamut colours.
+
+Choose "RC" (Relative Colorimetric) when the image's colours are mostly within a CMYK gamut: photographs with natural colours, skin tones, muted or pastel palettes, dark or desaturated art, mostly black-and-white or line art. RC keeps in-gamut colours accurate and only clips the few that are out of gamut.
+
+Judge by how much of the image, especially its focal areas, is strongly out of gamut, not by whether any single small detail is. Give a short reason.`;
+
+const INTENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    intent: { type: 'string', enum: ['P', 'RC'] },
+    reason: { type: 'string' },
+  },
+  required: ['intent', 'reason'],
+  additionalProperties: false,
+};
+
+const verifiedTokens = new Map(); // token -> expiry ms
+
+async function isValidStoreToken(env, shop, token) {
+  if (!env.SHOPIFY_SHOP || shop !== env.SHOPIFY_SHOP.toLowerCase()) return false;
+  if (env.ACCESS_KEY && safeEqual(token, env.ACCESS_KEY)) return true;
+  const exp = verifiedTokens.get(token);
+  if (exp && Date.now() < exp) return true;
+  const res = await fetch(`https://${shop}/admin/api/2024-01/shop.json?fields=id`, {
+    headers: { 'X-Shopify-Access-Token': token },
+  });
+  if (!res.ok) return false;
+  verifiedTokens.set(token, Date.now() + 60 * 60 * 1000);
+  return true;
+}
+
+async function classifyIntent(env, imageUrl) {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key':         env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2026-10-21',
+      'anthropic-beta':    'server-side-fallback-2026-07-01',
+      'content-type':      'application/json',
+    },
+    body: JSON.stringify({
+      model: 'claude-opus-5-5',
+      max_tokens: 4000,
+      fallbacks: 'default',
+      system: INTENT_PROMPT,
+      output_config: { effort: 'low', format: { type: 'json_schema', schema: INTENT_SCHEMA } },
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'url', url: imageUrl } },
+          { type: 'text', text: 'Which rendering intent should this artwork print with?' },
+        ],
+      }],
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Claude API ${res.status}: ${data?.error?.message || 'request failed'}`);
+  if (data.stop_reason === 'refusal') throw new Error('Claude declined to classify this image');
+  if (data.stop_reason === 'max_tokens') throw new Error('Claude ran out of tokens before answering');
+  const text = (data.content || []).find(b => b.type === 'text')?.text;
+  if (!text) throw new Error('Claude returned no answer');
+  return JSON.parse(text);
 }
 
 function safeEqual(a, b) {
@@ -84,8 +152,27 @@ export default {
       });
     }
 
+    if (url.pathname === '/intent') {
+      if (request.method !== 'POST') return json({ errors: 'POST only' }, 405);
+      if (!env.ANTHROPIC_API_KEY) return json({ errors: 'ANTHROPIC_API_KEY is not set on the Worker' }, 501);
+      const shop  = (url.searchParams.get('shop') || '').toLowerCase();
+      const token = request.headers.get('X-Shopify-Token') || '';
+      if (!token || !(await isValidStoreToken(env, shop, token))) {
+        return json({ errors: 'Not authorised for this store (check SHOPIFY_SHOP on the Worker)' }, 403);
+      }
+      const { imageUrl } = await request.json().catch(() => ({}));
+      if (typeof imageUrl !== 'string' || !/^https:\/\//i.test(imageUrl)) {
+        return json({ errors: 'imageUrl must be an https URL' }, 400);
+      }
+      try {
+        return json(await classifyIntent(env, imageUrl), 200);
+      } catch (e) {
+        return json({ errors: e.message }, 502);
+      }
+    }
+
     // ── SHOPIFY PROXY ───────────────────────────────────────────
-    let shop    = (url.searchParams.get('shop') || '').toLowerCase();
+    let shop    =(url.searchParams.get('shop') || '').toLowerCase();
     const given = request.headers.get('X-Shopify-Token') || '';
     const query = url.searchParams.get('query') || 'status=unfulfilled&limit=250&fields=id,order_number,created_at,line_items';
 
