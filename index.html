@@ -1017,7 +1017,7 @@ async function loadOrders() {
         qty = qty % fileUrls.length === 0 ? qty / fileUrls.length : 1;
       }
       fileUrls.forEach((fileUrl, urlIdx) => {
-        lineItems.push({ fileUrl, thumbUrl, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty });
+        lineItems.push({ fileUrl, thumbUrl, lineKey: isDbl ? `${o.id}:${li.id}` : `${o.id}:${li.id}:${urlIdx}`, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty });
       });
     }
     if (lineItems.length === 0) continue;
@@ -1745,51 +1745,68 @@ function setProgress(done, total) {
 
 const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-// Asks the Worker (which holds the Claude API key) for P/RC per thumbnail, 4 at a time.
-async function fetchIntents(fileList) {
+class IntentUnavailable extends Error {}
+
+// Asks the Worker (which holds the Claude API key) for P/RC. body is { imageUrl } or { imageData, mediaType }.
+async function requestIntent(body) {
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(`${PROXY_URL}/intent?shop=${encodeURIComponent(domain())}`, {
+        method: 'POST',
+        headers: { 'X-Shopify-Token': token(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      // An older Worker rejects POST at the CORS preflight, which surfaces as a network error
+      throw new IntentUnavailable();
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 501 || (res.ok && !['P', 'RC'].includes(data.intent))) throw new IntentUnavailable();
+    if (res.ok) return data;
+    if (res.status === 503 && attempt < 2) { await new Promise(r => setTimeout(r, 3000 * (attempt + 1))); continue; }
+    throw new Error(data.errors || `HTTP ${res.status}`);
+  }
+}
+
+async function previewForIntent(blob) {
+  const img   = await blobToImage(blob);
+  const scale = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width  = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+}
+
+// First pass: classify each unique order thumbnail, 4 at a time. Returns lineKey -> intent.
+async function fetchThumbnailIntents(fileList, state) {
   const thumbs = [...new Set(fileList.map(f => f.thumb).filter(Boolean))];
-  const missing = fileList.filter(f => !f.thumb).length;
-  if (missing) logLine(`${missing} file${missing !== 1 ? 's have' : ' has'} no thumbnail — no P/RC tag`, 'fail');
-  if (!thumbs.length) return {};
+  const byLine = {};
+  if (!thumbs.length) return byLine;
 
   logLine(`Asking Claude for rendering intent on ${thumbs.length} thumbnail${thumbs.length !== 1 ? 's' : ''}…`, 'info');
-  const results = {};
   const queue = [...thumbs];
-  let notSetUp = false;
-  const giveUp = () => {
-    if (!notSetUp) logLine('P/RC tagging is not set up on the Worker yet — downloading without tags', 'fail');
-    notSetUp = true;
-    queue.length = 0;
-  };
   const worker = async () => {
-    while (queue.length) {
+    while (queue.length && state.available) {
       const thumb = queue.shift();
-      const orders = [...new Set(fileList.filter(f => f.thumb === thumb).map(f => f.order))].join(', ');
-      let res;
+      const files = fileList.filter(f => f.thumb === thumb);
+      const orders = [...new Set(files.map(f => f.order))].join(', ');
       try {
-        res = await fetch(`${PROXY_URL}/intent?shop=${encodeURIComponent(domain())}`, {
-          method: 'POST',
-          headers: { 'X-Shopify-Token': token(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageUrl: thumb }),
-        });
-      } catch {
-        // An older Worker rejects POST at the CORS preflight, which surfaces as a network error
-        giveUp();
-        return;
-      }
-      try {
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 501 || (res.ok && !['P', 'RC'].includes(data.intent))) { giveUp(); return; }
-        if (!res.ok) throw new Error(data.errors || `HTTP ${res.status}`);
-        results[thumb] = data.intent;
+        const data = await requestIntent({ imageUrl: thumb });
+        files.forEach(f => { byLine[f.lineKey] = data.intent; });
         logLine(`${data.intent} for order ${escapeHtml(orders)} — ${escapeHtml(data.reason)}`, 'ok');
       } catch (e) {
-        logLine(`P/RC check failed for order ${escapeHtml(orders)} — ${escapeHtml(e.message)}`, 'fail');
+        if (e instanceof IntentUnavailable) { state.markUnavailable(); return; }
+        logLine(`Thumbnail check failed for order ${escapeHtml(orders)} (${escapeHtml(e.message)}) — will check the print file instead`, 'info');
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, thumbs.length) }, worker));
-  return results;
+  return byLine;
 }
 
 async function downloadSelected() {
@@ -1815,7 +1832,7 @@ async function downloadSelected() {
         suffixCounters[li.suffix] = (suffixCounters[li.suffix] || 0) + 1;
         index = `-${suffixCounters[li.suffix]}`;
       }
-      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, thumb: li.thumbUrl, url: li.fileUrl, order: o.number, orderId: o.id });
+      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, thumb: li.thumbUrl, lineKey: li.lineKey, url: li.fileUrl, order: o.number, orderId: o.id });
     });
   }
 
@@ -1837,24 +1854,42 @@ async function downloadSelected() {
   btn.disabled    = true;
   btn.textContent = 'Packaging…';
 
-  const intents = await fetchIntents(fileList);
-  for (const f of fileList) {
-    if (intents[f.thumb]) f.base += `-${intents[f.thumb]}`;
-    f.base += f.index;
-    if (f.qty > 1) f.base += `-x${f.qty}`;
-  }
+  const intentState = {
+    available: true,
+    markUnavailable() {
+      if (this.available) logLine('P/RC tagging is not set up on the Worker yet — downloading without tags', 'fail');
+      this.available = false;
+    },
+  };
+  const intentByLine = await fetchThumbnailIntents(fileList, intentState);
+  const fileName = (f, ext) => {
+    const intent = intentByLine[f.lineKey];
+    return `${f.base}${intent ? `-${intent}` : ''}${f.index}${f.qty > 1 ? `-x${f.qty}` : ''}.${ext}`;
+  };
 
   const zip = new JSZip();
 
   for (const f of fileList) {
-    let name = f.base;
+    let name = fileName(f, 'jpg');
     try {
       const res = await fetch(f.url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const rawBlob = await res.blob();
       const { blob: normBlob, ext, note, convertFailed } = await normalizeImage(rawBlob, f.url);
+
+      if (intentState.available && !intentByLine[f.lineKey]) {
+        try {
+          const data = await requestIntent({ imageData: await previewForIntent(normBlob), mediaType: 'image/jpeg' });
+          intentByLine[f.lineKey] = data.intent;
+          logLine(`${data.intent} for order ${escapeHtml(f.order)} (from print file) — ${escapeHtml(data.reason)}`, 'ok');
+        } catch (e) {
+          if (e instanceof IntentUnavailable) intentState.markUnavailable();
+          else logLine(`P/RC check failed for order ${escapeHtml(f.order)} — ${escapeHtml(e.message)}`, 'fail');
+        }
+      }
+      name = fileName(f, ext);
+
       if (convertFailed) {
-        name = `${f.base}.${ext}`;
         zip.file(name, normBlob);
         done++;
         setProgress(done + failed, total);
@@ -1863,7 +1898,6 @@ async function downloadSelected() {
       }
       const shouldEnhance = preset && enhancedOrders.has(f.orderId);
       const finalBlob = shouldEnhance ? await processImageWithPreset(normBlob, preset) : normBlob;
-      name = `${f.base}.${ext}`;
       zip.file(name, finalBlob);
       done++;
       setProgress(done + failed, total);

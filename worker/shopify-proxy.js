@@ -73,7 +73,7 @@ async function isValidStoreToken(env, shop, token) {
   return true;
 }
 
-async function classifyIntent(env, imageUrl) {
+async function classifyIntent(env, imageSource) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -91,14 +91,18 @@ async function classifyIntent(env, imageUrl) {
       messages: [{
         role: 'user',
         content: [
-          { type: 'image', source: { type: 'url', url: imageUrl } },
+          { type: 'image', source: imageSource },
           { type: 'text', text: 'Which rendering intent should this artwork print with?' },
         ],
       }],
     }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`Claude API ${res.status}: ${data?.error?.message || 'request failed'}`);
+  if (!res.ok) {
+    const err = new Error(`Claude API ${res.status}: ${data?.error?.message || 'request failed'}`);
+    err.retryable = res.status === 429 || res.status >= 500;
+    throw err;
+  }
   if (data.stop_reason === 'refusal') throw new Error('Claude declined to classify this image');
   if (data.stop_reason === 'max_tokens') throw new Error('Claude ran out of tokens before answering');
   const text = (data.content || []).find(b => b.type === 'text')?.text;
@@ -160,14 +164,20 @@ export default {
       if (!token || !(await isValidStoreToken(env, shop, token))) {
         return json({ errors: 'Not authorised for this store (check SHOPIFY_SHOP on the Worker)' }, 403);
       }
-      const { imageUrl } = await request.json().catch(() => ({}));
-      if (typeof imageUrl !== 'string' || !/^https:\/\//i.test(imageUrl)) {
-        return json({ errors: 'imageUrl must be an https URL' }, 400);
+      const { imageUrl, imageData, mediaType } = await request.json().catch(() => ({}));
+      let source;
+      if (typeof imageData === 'string' && imageData.length <= 6_000_000
+          && ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mediaType)) {
+        source = { type: 'base64', media_type: mediaType, data: imageData };
+      } else if (typeof imageUrl === 'string' && /^https:\/\//i.test(imageUrl)) {
+        source = { type: 'url', url: imageUrl };
+      } else {
+        return json({ errors: 'Send imageUrl (https) or imageData + mediaType' }, 400);
       }
       try {
-        return json(await classifyIntent(env, imageUrl), 200);
+        return json(await classifyIntent(env, source), 200);
       } catch (e) {
-        return json({ errors: e.message }, 502);
+        return json({ errors: e.message }, e.retryable ? 503 : 502);
       }
     }
 
