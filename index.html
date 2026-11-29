@@ -886,7 +886,7 @@ function clearCredentials() {
 }
 
 function domain() { return document.getElementById('store-domain').value.trim().replace(/\/$/, ''); }
-function token()  { return document.getElementById('api-token').value.trim(); }
+function token()  { return document.getElementById('api-token').value.trim().replace(/^["'`]+|["'`]+$/g, '').trim(); }
 
 // ── STATUS BAR ────────────────────────────────────────────────────
 function setStatus(msg, type) {
