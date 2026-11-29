@@ -885,8 +885,15 @@ function clearCredentials() {
   setStatus('Saved credentials cleared.', 'info');
 }
 
-function domain() { return document.getElementById('store-domain').value.trim().replace(/\/$/, ''); }
-function token()  { return document.getElementById('api-token').value.trim().replace(/^["'`]+|["'`]+$/g, '').trim(); }
+function domain() {
+  return document.getElementById('store-domain').value.trim().toLowerCase()
+    .replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+}
+// Pasted tokens can carry quotes, line breaks or invisible characters; a real token has none of these.
+function token()  {
+  return document.getElementById('api-token').value
+    .replace(/[\s\u00A0\u200B-\u200D\u2060\uFEFF]/g, '').replace(/^["'`]+|["'`]+$/g, '');
+}
 
 // ── STATUS BAR ────────────────────────────────────────────────────
 function setStatus(msg, type) {
@@ -952,7 +959,10 @@ async function loadOrders() {
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         const errMsg = typeof err.errors === 'string' ? err.errors : JSON.stringify(err.errors || err);
-        throw new Error(`API error ${res.status}: ${errMsg}`);
+        const hint = res.status === 401
+          ? ` — sent token ${t.slice(0, 9)}…${t.slice(-4)} (${t.length} characters) to ${d}`
+          : '';
+        throw new Error(`API error ${res.status}: ${errMsg}${hint}`);
       }
       const data = await res.json();
       allOrders = allOrders.concat(data.orders || []);
