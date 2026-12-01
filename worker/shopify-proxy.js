@@ -47,13 +47,18 @@ const FALLBACK_PROMPT = `You decide the ICC rendering intent for printing custom
 
 The preview may have a playmat layout drawn over it: zone outlines, labels such as BATTLEFIELD, LEGEND or MAIN DECK, a column of numbered circles, and a player name. Ignore that overlay and judge the artwork underneath.
 
-Default to "P" (Perceptual). Almost everything we print is AI-generated or digitally painted, and that includes images that look photorealistic: realistic people and faces, cinematic or dramatic lighting, glowing or neon accents, rich saturated colour, fantasy or game scenes, painterly landscapes. These images are rendered with more saturation and contrast than the printer can reproduce. Printed with Relative Colorimetric they come out oversaturated, with blocked-up colour and lost detail. Perceptual compresses the whole range so they print the way they look on screen. A photorealistic look is NOT a reason to choose RC.
+Decide by HOW the image is drawn, not by its subject. Look closely at the whole image before answering.
 
-Choose "RC" (Relative Colorimetric) only when the image is clearly one of these:
-- A genuine camera photograph: a real snapshot or portrait with natural, everyday lighting and colour, the noise, lens blur and imperfections of a real camera, and no fantasy elements, stylised lighting or glow effects.
-- Flat, simple graphics: logos, text, or a few solid colours, where matching exact colours matters more than smooth gradients.
+Choose "P" (Perceptual) for rendered, shaded artwork: AI-generated or digitally painted images, including ones that look photorealistic (realistic people and faces, cinematic or dramatic lighting, glowing or neon accents, rich saturated colour, fantasy or game scenes, painterly landscapes). These have smooth gradients, soft shading and lighting effects rendered with more saturation and contrast than the printer can reproduce. With Relative Colorimetric they print oversaturated, with blocked-up colour and lost detail; Perceptual compresses the range so they print the way they look on screen. A photorealistic look is NOT a reason to choose RC.
 
-If you are unsure, choose "P". Give a one-sentence reason that says what kind of image it is.`;
+Choose "RC" (Relative Colorimetric) when the image is mostly made of flat colour:
+- Flat 2D illustration: cartoon, cel-shaded, anime with hard-edged shading, vector art, comic or poster styles, where most of the image is areas of solid colour with crisp edges and little gradient. Perceptual would wash these solid colours out; RC keeps them bold and accurate.
+- Logos, text, patterns and simple graphics with a few solid colours.
+- A genuine camera photograph with natural, everyday lighting and colour (real camera noise and lens blur, no fantasy elements or stylised lighting).
+
+When an image mixes both, weigh what covers most of the area and what the eye is drawn to: large flat colour regions point to RC, large soft-shaded or glowing regions point to P. If it is still genuinely unclear, choose "P".
+
+Give a one-sentence reason naming the style you saw (for example "flat cel-shaded illustration with large solid areas" or "AI-rendered fantasy scene with glowing gradients").`;
 let promptCache = null; // { text, expiresAt }
 
 async function getIntentPrompt() {
@@ -105,10 +110,10 @@ async function classifyIntent(env, imageSource) {
     },
     body: JSON.stringify({
       model: 'claude-opus-5-5',
-      max_tokens: 4000,
+      max_tokens: 16000,
       fallbacks: 'default',
       system: await getIntentPrompt(),
-      output_config: { effort: 'low', format: { type: 'json_schema', schema: INTENT_SCHEMA } },
+      output_config: { effort: 'high', format: { type: 'json_schema', schema: INTENT_SCHEMA } },
       messages: [{
         role: 'user',
         content: [
