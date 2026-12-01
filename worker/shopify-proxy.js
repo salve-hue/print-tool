@@ -40,13 +40,34 @@ async function getClientCredentialsToken(env, force = false) {
 }
 
 // ── RENDERING INTENT (Claude) ─────────────────────────────────────
-const INTENT_PROMPT = `You are a prepress technician deciding the ICC rendering intent for printing a customer's artwork on a cloth playmat with a CMYK inkjet printer. You are shown a thumbnail of the artwork (sRGB).
+// Instructions are read from the site so they can be tuned without redeploying the Worker;
+// this copy is the fallback if that fetch fails.
+const PROMPT_URL = 'https://salve-hue.github.io/print-tool/intent-prompt.txt';
+const FALLBACK_PROMPT = `You decide the ICC rendering intent for printing customer artwork on a cloth playmat with a CMYK inkjet printer. You are shown a preview of the artwork in sRGB.
 
-Choose "P" (Perceptual) when a meaningful part of the image uses colours a CMYK printer cannot reproduce: neon or highly saturated blues, greens, purples, oranges, reds, glowing effects, vivid gradients. Perceptual compresses the whole gamut so those areas keep their detail and gradients don't band or clip, at the cost of slightly duller in-gamut colours.
+The preview may have a playmat layout drawn over it: zone outlines, labels such as BATTLEFIELD, LEGEND or MAIN DECK, a column of numbered circles, and a player name. Ignore that overlay and judge the artwork underneath.
 
-Choose "RC" (Relative Colorimetric) when the image's colours are mostly within a CMYK gamut: photographs with natural colours, skin tones, muted or pastel palettes, dark or desaturated art, mostly black-and-white or line art. RC keeps in-gamut colours accurate and only clips the few that are out of gamut.
+Default to "P" (Perceptual). Almost everything we print is AI-generated or digitally painted, and that includes images that look photorealistic: realistic people and faces, cinematic or dramatic lighting, glowing or neon accents, rich saturated colour, fantasy or game scenes, painterly landscapes. These images are rendered with more saturation and contrast than the printer can reproduce. Printed with Relative Colorimetric they come out oversaturated, with blocked-up colour and lost detail. Perceptual compresses the whole range so they print the way they look on screen. A photorealistic look is NOT a reason to choose RC.
 
-Judge by how much of the image, especially its focal areas, is strongly out of gamut, not by whether any single small detail is. Give a short reason.`;
+Choose "RC" (Relative Colorimetric) only when the image is clearly one of these:
+- A genuine camera photograph: a real snapshot or portrait with natural, everyday lighting and colour, the noise, lens blur and imperfections of a real camera, and no fantasy elements, stylised lighting or glow effects.
+- Flat, simple graphics: logos, text, or a few solid colours, where matching exact colours matters more than smooth gradients.
+
+If you are unsure, choose "P". Give a one-sentence reason that says what kind of image it is.`;
+let promptCache = null; // { text, expiresAt }
+
+async function getIntentPrompt() {
+  if (promptCache && Date.now() < promptCache.expiresAt) return promptCache.text;
+  try {
+    const res  = await fetch(PROMPT_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
+    const text = res.ok ? (await res.text()).trim() : '';
+    if (text.length > 100) {
+      promptCache = { text, expiresAt: Date.now() + 5 * 60 * 1000 };
+      return text;
+    }
+  } catch {}
+  return FALLBACK_PROMPT;
+}
 
 const INTENT_SCHEMA = {
   type: 'object',
@@ -86,7 +107,7 @@ async function classifyIntent(env, imageSource) {
       model: 'claude-opus-5-5',
       max_tokens: 4000,
       fallbacks: 'default',
-      system: INTENT_PROMPT,
+      system: await getIntentPrompt(),
       output_config: { effort: 'low', format: { type: 'json_schema', schema: INTENT_SCHEMA } },
       messages: [{
         role: 'user',
