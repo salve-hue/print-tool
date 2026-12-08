@@ -1829,15 +1829,24 @@ async function downloadSelected() {
   for (const o of toDownload) {
     // Count how many single-sided items share each suffix — only those get a counter
     const suffixTotals = {};
+    // Double-sided mats are counted per line item (both sides share one lineKey), so an
+    // order with several double-sided mats of the same size gets -1-DBL1, -2-DBL1, …
+    const dblLines = {};
     o.lineItems.forEach(li => {
-      if (!li.isDbl) suffixTotals[li.suffix] = (suffixTotals[li.suffix] || 0) + 1;
+      if (li.isDbl) {
+        (dblLines[li.suffix] = dblLines[li.suffix] || []);
+        if (!dblLines[li.suffix].includes(li.lineKey)) dblLines[li.suffix].push(li.lineKey);
+      } else {
+        suffixTotals[li.suffix] = (suffixTotals[li.suffix] || 0) + 1;
+      }
     });
     const suffixCounters = {};
 
     o.lineItems.forEach(li => {
       let index = '';
       if (li.isDbl) {
-        index = `-DBL${li.dblIdx}`;
+        const mats = dblLines[li.suffix];
+        index = `${mats.length > 1 ? `-${mats.indexOf(li.lineKey) + 1}` : ''}-DBL${li.dblIdx}`;
       } else if (suffixTotals[li.suffix] > 1) {
         suffixCounters[li.suffix] = (suffixCounters[li.suffix] || 0) + 1;
         index = `-${suffixCounters[li.suffix]}`;
@@ -1876,6 +1885,16 @@ async function downloadSelected() {
     const intent = intentByLine[f.lineKey];
     return `${f.base}${intent ? `-${intent}` : ''}${f.index}${f.qty > 1 ? `-x${f.qty}` : ''}.${ext}`;
   };
+  // Safety net: never let two files share a name, or the ZIP silently keeps only the last one.
+  const usedNames = new Set();
+  const uniqueName = (name) => {
+    if (!usedNames.has(name.toLowerCase())) { usedNames.add(name.toLowerCase()); return name; }
+    const dot = name.lastIndexOf('.');
+    for (let n = 2; ; n++) {
+      const alt = `${name.slice(0, dot)}-dup${n}${name.slice(dot)}`;
+      if (!usedNames.has(alt.toLowerCase())) { usedNames.add(alt.toLowerCase()); return alt; }
+    }
+  };
 
   const zip = new JSZip();
 
@@ -1897,7 +1916,7 @@ async function downloadSelected() {
           else logLine(`P/RC check failed for order ${escapeHtml(f.order)} — ${escapeHtml(e.message)}`, 'fail');
         }
       }
-      name = fileName(f, ext);
+      name = uniqueName(fileName(f, ext));
 
       if (convertFailed) {
         zip.file(name, normBlob);
