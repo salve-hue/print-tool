@@ -233,6 +233,22 @@
     background: rgba(63,185,80,0.07);
   }
 
+  /* ── CLAUDE PRINT PREP TOGGLES (toolbar) ── */
+  .prep-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-sec);
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .prep-toggle input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+
   /* ── ORDER TABLE ── */
   .order-table {
     border: 1px solid var(--border);
@@ -802,6 +818,12 @@
           <span id="file-count-badge">0</span> print files
         </div>
         <div id="enhance-indicator">No Enhancement</div>
+        <label class="prep-toggle" title="Claude adds small black-point, contrast and colour corrections to hazy or washed-out art. Files that already look right are left alone.">
+          <input type="checkbox" id="prep-tone" onchange="setPrepOpt('tone', this.checked)"> Fix haze
+        </label>
+        <label class="prep-toggle" title="When a file's shape doesn't match the mat size in the order, Claude finds the subject and the file is cropped (or extended with a blurred fill) to the mat's size at 300 DPI.">
+          <input type="checkbox" id="prep-fit" onchange="setPrepOpt('fit', this.checked)"> Fit to mat
+        </label>
       </div>
       <div class="toolbar-right">
         <button class="btn btn-ghost" onclick="selectAll()">Select All</button>
@@ -859,8 +881,21 @@ let filteredOrders = [];
 let selected = new Set();
 let enhancedOrders = new Set(); // order IDs marked for enhancement
 
+// Claude print prep switches (rendering intent always runs). Remembered per browser.
+const prepOpts = { tone: true, fit: true };
+try {
+  prepOpts.tone = localStorage.getItem('pfd_prep_tone') !== '0';
+  prepOpts.fit  = localStorage.getItem('pfd_prep_fit')  !== '0';
+} catch {}
+function setPrepOpt(name, on) {
+  prepOpts[name] = on;
+  try { localStorage.setItem(`pfd_prep_${name}`, on ? '1' : '0'); } catch {}
+}
+
 // ── CREDENTIALS ───────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('prep-tone').checked = prepOpts.tone;
+  document.getElementById('prep-fit').checked  = prepOpts.fit;
   const d = localStorage.getItem('pfd_domain');
   const t = localStorage.getItem('pfd_token');
   if (d) document.getElementById('store-domain').value = d;
@@ -893,6 +928,20 @@ function domain() {
 function token()  {
   return document.getElementById('api-token').value
     .replace(/[\s\u00A0\u200B-\u200D\u2060\uFEFF]/g, '').replace(/^["'`]+|["'`]+$/g, '');
+}
+
+// Mat size in inches (trim size, landscape) from the product title, variant or Size option,
+// e.g. 'Custom 24" x 14" Playmat'. Products with no size (deck boxes, some partner mats) return null.
+function parseMatSize(texts, suffix) {
+  const s = texts.filter(Boolean).join(' ');
+  const m = s.match(/(\d{1,2}(?:\.\d+)?)\s*(?:"|”|''|in\b|inch(?:es)?)?\s*[x×]\s*(\d{1,2}(?:\.\d+)?)\s*(?:"|”|''|in\b|inch)/i);
+  if (m) {
+    const a = parseFloat(m[1]), b = parseFloat(m[2]);
+    if (a >= 4 && b >= 4) return { w: Math.max(a, b), h: Math.min(a, b) };
+  }
+  if (/^EXT/.test(suffix)) return { w: 28, h: 14 };
+  if (/^EXP/.test(suffix)) return { w: 28, h: 16 };
+  return null;
 }
 
 // ── STATUS BAR ────────────────────────────────────────────────────
@@ -1026,8 +1075,9 @@ async function loadOrders() {
       if (!isDbl && fileUrls.length > 1) {
         qty = qty % fileUrls.length === 0 ? qty / fileUrls.length : 1;
       }
+      const mat = parseMatSize([li.title, li.variant_title, props.find(p => /^size$/i.test(p.name || ''))?.value], suffix);
       fileUrls.forEach((fileUrl, urlIdx) => {
-        lineItems.push({ fileUrl, thumbUrl, lineKey: isDbl ? `${o.id}:${li.id}` : `${o.id}:${li.id}:${urlIdx}`, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty });
+        lineItems.push({ fileUrl, thumbUrl, lineKey: isDbl ? `${o.id}:${li.id}` : `${o.id}:${li.id}:${urlIdx}`, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty, mat });
       });
     }
     if (lineItems.length === 0) continue;
@@ -1757,12 +1807,13 @@ const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<':
 
 class IntentUnavailable extends Error {}
 
-// Asks the Worker (which holds the Claude API key) for P/RC. body is { imageUrl } or { imageData, mediaType }.
-async function requestIntent(body) {
+// Asks the Worker (which holds the Claude API key) to check an image. Throws IntentUnavailable when
+// the Worker has no such route or no API key, so the caller can fall back instead of failing each file.
+async function callWorker(path, body, isValid) {
   for (let attempt = 0; ; attempt++) {
     let res;
     try {
-      res = await fetch(`${PROXY_URL}/intent?shop=${encodeURIComponent(domain())}`, {
+      res = await fetch(`${PROXY_URL}/${path}?shop=${encodeURIComponent(domain())}`, {
         method: 'POST',
         headers: { 'X-Shopify-Token': token(), 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -1772,51 +1823,211 @@ async function requestIntent(body) {
       throw new IntentUnavailable();
     }
     const data = await res.json().catch(() => ({}));
-    if (res.status === 501 || (res.ok && !['P', 'RC'].includes(data.intent))) throw new IntentUnavailable();
+    // An older Worker sends unknown paths to the Shopify proxy, so a reply without the expected
+    // fields (or a 4xx other than 403) means the route doesn't exist there yet.
+    if (res.status === 501 || (res.ok && !isValid(data))
+        || (res.status >= 400 && res.status < 500 && res.status !== 403 && res.status !== 429)) throw new IntentUnavailable();
     if (res.ok) return data;
     if (res.status === 503 && attempt < 2) { await new Promise(r => setTimeout(r, 3000 * (attempt + 1))); continue; }
     throw new Error(data.errors || `HTTP ${res.status}`);
   }
 }
 
-async function previewForIntent(blob) {
-  const img   = await blobToImage(blob);
-  const scale = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+// P/RC only (older Worker route). body is { imageUrl } or { imageData, mediaType }.
+const requestIntent = body => callWorker('intent', body, d => ['P', 'RC'].includes(d.intent));
+// Full print prep: intent (P/RC/S), tone corrections and the subject box for fitting.
+const requestPrep = body => callWorker('prep', body,
+  d => ['P', 'RC', 'S'].includes(d.intent) && typeof d.haze === 'number' && d.subject && typeof d.subject.left === 'number');
+
+// ── CLAUDE PRINT PREP ─────────────────────────────────────────────
+// Claude reads images up to 2576px on the long edge; 1536px keeps detail and stays quick.
+const PREVIEW_EDGE = 1536;
+
+// A JPEG preview of the file for Claude (base64), plus brightness and colour measurements
+// so Claude's tone decisions are anchored to real numbers.
+async function measureImage(blob) {
+  const img = await blobToImage(blob);
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const scale  = Math.min(1, PREVIEW_EDGE / Math.max(W, H));
   const canvas = document.createElement('canvas');
-  canvas.width  = Math.max(1, Math.round(img.naturalWidth * scale));
-  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  canvas.width  = Math.max(1, Math.round(W * scale));
+  canvas.height = Math.max(1, Math.round(H * scale));
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const hist = new Uint32Array(256);
+  let satSum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    hist[Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)]++;
+    const max = Math.max(r, g, b);
+    satSum += max ? (max - Math.min(r, g, b)) / max : 0;
+  }
+  const n = data.length / 4;
+  const pct = p => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= n * p) return v; } return 255; };
+  return {
+    W, H, pw: canvas.width, ph: canvas.height,
+    preview: canvas.toDataURL('image/jpeg', 0.88).split(',')[1],
+    stats: { dark05: pct(0.005), dark2: pct(0.02), median: pct(0.5), light2: pct(0.98), light05: pct(0.995), saturation: Math.round(satSum / n * 100) },
+  };
 }
 
-// First pass: classify each unique order thumbnail, 4 at a time. Returns lineKey -> intent.
-async function fetchThumbnailIntents(fileList, state) {
-  const thumbs = [...new Set(fileList.map(f => f.thumb).filter(Boolean))];
-  const byLine = {};
-  if (!thumbs.length) return byLine;
+// Print files are the mat's trim size plus 0.25" bleed on each side at 300 DPI. A file whose shape
+// matches either size (within 2%) is left alone; returns null then.
+function fitTarget(W, H, mat) {
+  if (!mat) return null;
+  const tw = Math.round((mat.w + 0.5) * 300), th = Math.round((mat.h + 0.5) * 300);
+  const a = W / H, close = (x, y) => Math.abs(x - y) / y <= 0.02;
+  const label = `${mat.w}" x ${mat.h}"`;
+  if (close(a, tw / th) || close(a, mat.w / mat.h)) return null;
+  if (close(1 / a, tw / th) || close(1 / a, mat.w / mat.h)) return { rotated: true, tw, th, label };
+  return { tw, th, label };
+}
 
-  logLine(`Asking Claude for rendering intent on ${thumbs.length} thumbnail${thumbs.length !== 1 ? 's' : ''}…`, 'info');
-  const queue = [...thumbs];
-  const worker = async () => {
-    while (queue.length && state.available) {
-      const thumb = queue.shift();
-      const files = fileList.filter(f => f.thumb === thumb);
-      const orders = [...new Set(files.map(f => f.order))].join(', ');
-      try {
-        const data = await requestIntent({ imageUrl: thumb });
-        files.forEach(f => { byLine[f.lineKey] = data.intent; });
-        logLine(`${data.intent} for order ${escapeHtml(orders)} — ${escapeHtml(data.reason)}`, 'ok');
-      } catch (e) {
-        if (e instanceof IntentUnavailable) { state.markUnavailable(); return; }
-        logLine(`Thumbnail check failed for order ${escapeHtml(orders)} (${escapeHtml(e.message)}) — will check the print file instead`, 'info');
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(4, thumbs.length) }, worker));
-  return byLine;
+// Where to cut, in source pixels. subj is the box Claude says must stay visible.
+// If it fits in a mat-shaped window, crop around it; if not and Claude says the edges can be
+// extended, keep the subject and fill the rest of the mat with a blurred copy of the image.
+function planFit(W, H, fit, subj, extendOk) {
+  const A = fit.tw / fit.th;
+  const tall = W / H < A;
+  const len  = tall ? H : W;
+  const win  = tall ? W / A : H * A;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const s0 = clamp(tall ? subj.top : subj.left, 0, len);
+  const s1 = clamp(tall ? subj.bottom : subj.right, s0, len);
+  const need = s1 - s0;
+  const rect = (start, size) => tall ? { x: 0, y: start, w: W, h: size } : { x: start, y: 0, w: size, h: H };
+  if (need > win && extendOk) {
+    const keep = Math.min(len, need * 1.06);
+    return { mode: 'extend', tall, rect: rect(clamp((s0 + s1) / 2 - keep / 2, 0, len - keep), keep) };
+  }
+  let start = (s0 + s1) / 2 - win / 2;
+  if (need <= win) start = clamp(start, s1 - win, s0);
+  return { mode: 'crop', tall, cut: need > win, rect: rect(clamp(start, 0, len - win), win), keptPct: Math.round(win / len * 100) };
+}
+
+// Turns Claude's tone answer into safe, small corrections. haze (0–1) removes that share of the
+// measured lift in the darkest tones; contrast and vibrance are capped. Returns null if negligible.
+function planTone(a, stats) {
+  const haze       = Math.min(1, Math.max(0, Number(a.haze) || 0));
+  const blackPoint = Math.min(60, Math.round(haze * Math.max(0, stats.dark05 - 3)));
+  const contrast   = Math.min(20, Math.max(-10, Math.round(Number(a.contrast) || 0)));
+  const vibrance   = Math.min(20, Math.max(-15, Math.round(Number(a.vibrance) || 0)));
+  if (blackPoint < 3 && Math.abs(contrast) < 3 && Math.abs(vibrance) < 3) return null;
+  return { blackPoint, contrast, vibrance, median: stats.median };
+}
+
+// Black point plus a gentle midtone S-curve, as one lookup table. A gamma keeps the median at the
+// same brightness, so removing haze deepens the darks without darkening the whole image.
+function toneLut(blackPoint, contrast, median = 128) {
+  const lut = new Uint8ClampedArray(256);
+  const k = contrast / 50;
+  const m = Math.min(250, Math.max(blackPoint + 5, median));
+  const gamma = blackPoint > 0 ? Math.min(1, Math.max(0.6, Math.log(m / 255) / Math.log((m - blackPoint) / (255 - blackPoint)))) : 1;
+  for (let v = 0; v < 256; v++) {
+    let x = Math.pow(Math.max(0, v - blackPoint) / (255 - blackPoint), gamma);
+    x += k * (x * x * (3 - 2 * x) - x);
+    lut[v] = Math.round(Math.min(1, Math.max(0, x)) * 255);
+  }
+  return lut;
+}
+
+// A soft, blurred copy of the whole image covering the mat, used behind an extended image.
+function blurredCover(ctx, img, outW, outH) {
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const sc = Math.max(outW / W, outH / H), sw = outW / sc, sh = outH / sc;
+  const small = document.createElement('canvas');
+  small.width = 64; small.height = Math.max(1, Math.round(64 * outH / outW));
+  small.getContext('2d').drawImage(img, (W - sw) / 2, (H - sh) / 2, sw, sh, 0, 0, small.width, small.height);
+  const mid = document.createElement('canvas');
+  mid.width = 640; mid.height = Math.max(1, Math.round(640 * outH / outW));
+  const mctx = mid.getContext('2d');
+  mctx.imageSmoothingQuality = 'high';
+  mctx.filter = 'blur(6px)'; // ignored where unsupported; scaling up from 64px already blurs
+  mctx.drawImage(small, -20, -20, mid.width + 40, mid.height + 40);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(mid, 0, 0, outW, outH);
+}
+
+async function renderPrepared(blob, ext, plan) {
+  const img = await blobToImage(blob);
+  const fit = plan.fit;
+  const canvas = document.createElement('canvas');
+  canvas.width  = fit ? fit.tw : img.naturalWidth;
+  canvas.height = fit ? fit.th : img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  if (ext !== 'png') { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+
+  if (!fit) {
+    ctx.drawImage(img, 0, 0);
+  } else if (fit.mode === 'crop') {
+    const r = fit.rect;
+    ctx.drawImage(img, r.x, r.y, r.w, r.h, 0, 0, canvas.width, canvas.height);
+  } else {
+    blurredCover(ctx, img, canvas.width, canvas.height);
+    const r  = fit.rect;
+    const sc = Math.min(canvas.width / r.w, canvas.height / r.h);
+    const dw = Math.round(r.w * sc), dh = Math.round(r.h * sc);
+    const fg = document.createElement('canvas');
+    fg.width = dw; fg.height = dh;
+    const fctx = fg.getContext('2d');
+    fctx.imageSmoothingQuality = 'high';
+    fctx.drawImage(img, r.x, r.y, r.w, r.h, 0, 0, dw, dh);
+    // Feather the edges that meet the blurred fill so there's no hard seam
+    const sides = dw < canvas.width, len = sides ? dw : dh;
+    const f = Math.max(2, Math.round(Math.min(dw, dh) * 0.04)) / len;
+    const g = sides ? fctx.createLinearGradient(0, 0, dw, 0) : fctx.createLinearGradient(0, 0, 0, dh);
+    g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(f, 'rgba(0,0,0,1)');
+    g.addColorStop(1 - f, 'rgba(0,0,0,1)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    fctx.globalCompositeOperation = 'destination-in';
+    fctx.fillStyle = g;
+    fctx.fillRect(0, 0, dw, dh);
+    ctx.drawImage(fg, Math.round((canvas.width - dw) / 2), Math.round((canvas.height - dh) / 2));
+    fg.width = fg.height = 0;
+  }
+
+  if (plan.tone) {
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const d = imageData.data, lut = toneLut(plan.tone.blackPoint, plan.tone.contrast, plan.tone.median);
+    for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; }
+    if (plan.tone.vibrance) applyVibrance(d, plan.tone.vibrance);
+    ctx.putImageData(imageData, 0, 0);
+  }
+
+  const mime = ext === 'png' ? 'image/png' : 'image/jpeg';
+  const out = await new Promise((resolve, reject) =>
+    canvas.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), mime, 0.95));
+  canvas.width = canvas.height = 0;
+  return setDpi300(out);
+}
+
+const signed = v => (v > 0 ? `+${v}` : `${v}`);
+function toneNote(t) {
+  const parts = [];
+  if (t.blackPoint >= 3) parts.push(`black point ${t.blackPoint}`);
+  if (Math.abs(t.contrast) >= 3) parts.push(`contrast ${signed(t.contrast)}`);
+  if (Math.abs(t.vibrance) >= 3) parts.push(`vibrance ${signed(t.vibrance)}`);
+  return `tone: ${parts.join(', ')}`;
+}
+function fitNote(fit) {
+  const r = fit.rect;
+  const dpi = Math.round(300 / Math.min(fit.tw / r.w, fit.th / r.h));
+  let note = fit.mode === 'crop'
+    ? `cropped to ${fit.label} (kept ${fit.keptPct}% of the ${fit.tall ? 'height' : 'width'})${fit.cut ? ' — subject didn\'t fully fit, check it' : ''}`
+    : `fitted to ${fit.label} with blurred fill ${fit.tall ? 'at the sides' : 'top and bottom'}`;
+  if (dpi < 150) note += ` — only ~${dpi} DPI, may print soft`;
+  return note;
+}
+
+// Runs heavy image work one file at a time so several full-size canvases never exist at once.
+function serialQueue() {
+  let tail = Promise.resolve();
+  return fn => { const run = tail.then(fn); tail = run.catch(() => {}); return run; };
 }
 
 async function downloadSelected() {
@@ -1851,13 +2062,12 @@ async function downloadSelected() {
         suffixCounters[li.suffix] = (suffixCounters[li.suffix] || 0) + 1;
         index = `-${suffixCounters[li.suffix]}`;
       }
-      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, thumb: li.thumbUrl, lineKey: li.lineKey, url: li.fileUrl, order: o.number, orderId: o.id });
+      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, mat: li.mat, url: li.fileUrl, order: o.number, orderId: o.id });
     });
   }
 
   const markedCount = preset ? toDownload.filter(o => enhancedOrders.has(o.id)).length : 0;
   const total = fileList.length;
-  let done = 0, failed = 0;
 
   document.getElementById('progress-wrap').style.display = 'block';
   document.getElementById('progress-log').innerHTML = '';
@@ -1868,24 +2078,112 @@ async function downloadSelected() {
     ? `Starting download — ${markedCount} order${markedCount !== 1 ? 's' : ''} will use preset "${preset.name}"…`
     : `Starting download of ${total} file${total !== 1 ? 's' : ''} from ${toDownload.length} orders…`;
   logLine(startMsg, 'info');
+  const checks = ['rendering intent', prepOpts.tone && 'haze', prepOpts.fit && 'mat fit'].filter(Boolean).join(', ');
+  logLine(`Claude checks each file (${checks}) — about 10–30 seconds per file, 3 at a time`, 'info');
 
   const btn = document.getElementById('download-btn');
   btn.disabled    = true;
   btn.textContent = 'Packaging…';
 
-  const intentState = {
-    available: true,
-    markUnavailable() {
-      if (this.available) logLine('P/RC tagging is not set up on the Worker yet — downloading without tags', 'fail');
-      this.available = false;
-    },
+  // 'prep' = full check; 'intent' = Worker not updated yet, P/RC only; 'off' = no Claude on the Worker
+  const prep = { route: 'prep' };
+  async function analyse(m, fit) {
+    if (prep.route === 'prep') {
+      try {
+        return await requestPrep({
+          imageData: m.preview, mediaType: 'image/jpeg', width: m.pw, height: m.ph, stats: m.stats,
+          fit: fit && !fit.rotated ? { mat: fit.label, aspect: fit.tw / fit.th } : null,
+        });
+      } catch (e) {
+        if (!(e instanceof IntentUnavailable)) throw e;
+        if (prep.route === 'prep') {
+          prep.route = 'intent';
+          logLine('The Worker needs updating for haze fixes and mat fitting — tagging P/RC only for now', 'fail');
+        }
+      }
+    }
+    if (prep.route === 'intent') {
+      try {
+        const d = await requestIntent({ imageData: m.preview, mediaType: 'image/jpeg' });
+        return { intent: d.intent, intent_reason: d.reason };
+      } catch (e) {
+        if (!(e instanceof IntentUnavailable)) throw e;
+        if (prep.route !== 'off') {
+          prep.route = 'off';
+          logLine('P/RC tagging is not set up on the Worker yet — downloading without tags', 'fail');
+        }
+      }
+    }
+    return null;
+  }
+
+  const heavy   = serialQueue();
+  const results = new Array(total);
+  let settled = 0;
+
+  const processFile = async (f, idx) => {
+    const who = `order ${escapeHtml(f.order)}${f.index ? ` ${escapeHtml(f.index.replace(/^-/, ''))}` : ''}`;
+    let ext = 'jpg';
+    try {
+      const res = await fetch(f.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rawBlob = await res.blob();
+      const norm = await heavy(() => normalizeImage(rawBlob, f.url));
+      let blob = norm.blob;
+      ext = norm.ext;
+      if (norm.convertFailed) {
+        results[idx] = { f, ext, blob, warn: `couldn't convert ${norm.convertFailed}, saved original` };
+        return;
+      }
+      const notes = [norm.note];
+
+      if (prep.route !== 'off') {
+        const m   = await heavy(() => measureImage(blob));
+        const fit = fitTarget(m.W, m.H, f.mat);
+        let a = null;
+        try { a = await analyse(m, prepOpts.fit ? fit : null); }
+        catch (e) { logLine(`Claude check failed for ${who} — ${escapeHtml(e.message)}`, 'fail'); }
+
+        const plan = {};
+        if (a) {
+          f.intent = a.intent;
+          logLine(`${a.intent} for ${who} — ${escapeHtml(a.intent_reason)}`, 'ok');
+          if (prepOpts.tone && a.haze !== undefined) {
+            plan.tone = planTone(a, m.stats);
+            if (plan.tone) {
+              notes.push(toneNote(plan.tone));
+              if (a.tone_reason) logLine(`Tone for ${who} — ${escapeHtml(a.tone_reason)}`, 'info');
+            }
+          }
+          if (prepOpts.fit && fit && !fit.rotated && a.subject) {
+            const k = m.W / m.pw, s = a.subject;
+            plan.fit = { ...fit, ...planFit(m.W, m.H, fit, { left: s.left * k, top: s.top * k, right: s.right * k, bottom: s.bottom * k }, a.extend_ok) };
+            notes.push(fitNote(plan.fit));
+            if (a.fit_reason) logLine(`Fit for ${who} — ${escapeHtml(a.fit_reason)}`, 'info');
+          }
+        }
+        if (fit?.rotated) notes.push(`looks rotated for a ${fit.label} mat — left as is`);
+        else if (fit && !plan.fit) notes.push(`shape doesn't match ${fit.label}${prepOpts.fit ? '' : ' (Fit to mat is off)'} — not fitted`);
+        if (plan.tone || plan.fit) blob = await heavy(() => renderPrepared(blob, ext, plan));
+      }
+
+      if (preset && enhancedOrders.has(f.orderId)) {
+        blob = await heavy(() => processImageWithPreset(blob, preset));
+        notes.push('enhanced');
+      }
+      results[idx] = { f, ext, blob, notes: notes.filter(Boolean) };
+    } catch (e) {
+      results[idx] = { f, ext, error: e.message };
+    } finally {
+      setProgress(++settled, total);
+    }
   };
-  const intentByLine = await fetchThumbnailIntents(fileList, intentState);
-  const fileName = (f, ext) => {
-    const intent = intentByLine[f.lineKey];
-    return `${f.base}${intent ? `-${intent}` : ''}${f.index}${f.qty > 1 ? `-x${f.qty}` : ''}.${ext}`;
-  };
-  // Safety net: never let two files share a name, or the ZIP silently keeps only the last one.
+
+  let next = 0;
+  const worker = async () => { while (next < total) { const i = next++; await processFile(fileList[i], i); } };
+  await Promise.all(Array.from({ length: Math.min(3, total) }, worker));
+
+  // Name and add files in order. Never let two files share a name, or the ZIP keeps only the last one.
   const usedNames = new Set();
   const uniqueName = (name) => {
     if (!usedNames.has(name.toLowerCase())) { usedNames.add(name.toLowerCase()); return name; }
@@ -1895,48 +2193,17 @@ async function downloadSelected() {
       if (!usedNames.has(alt.toLowerCase())) { usedNames.add(alt.toLowerCase()); return alt; }
     }
   };
+  const fileName = (f, ext) => `${f.base}${f.intent ? `-${f.intent}` : ''}${f.index}${f.qty > 1 ? `-x${f.qty}` : ''}.${ext}`;
 
   const zip = new JSZip();
-
-  for (const f of fileList) {
-    let name = fileName(f, 'jpg');
-    try {
-      const res = await fetch(f.url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const rawBlob = await res.blob();
-      const { blob: normBlob, ext, note, convertFailed } = await normalizeImage(rawBlob, f.url);
-
-      if (intentState.available && !intentByLine[f.lineKey]) {
-        try {
-          const data = await requestIntent({ imageData: await previewForIntent(normBlob), mediaType: 'image/jpeg' });
-          intentByLine[f.lineKey] = data.intent;
-          logLine(`${data.intent} for order ${escapeHtml(f.order)} (from print file) — ${escapeHtml(data.reason)}`, 'ok');
-        } catch (e) {
-          if (e instanceof IntentUnavailable) intentState.markUnavailable();
-          else logLine(`P/RC check failed for order ${escapeHtml(f.order)} — ${escapeHtml(e.message)}`, 'fail');
-        }
-      }
-      name = uniqueName(fileName(f, ext));
-
-      if (convertFailed) {
-        zip.file(name, normBlob);
-        done++;
-        setProgress(done + failed, total);
-        logLine(`⚠ ${name} — couldn't convert ${convertFailed}, saved original`, 'fail');
-        continue;
-      }
-      const shouldEnhance = preset && enhancedOrders.has(f.orderId);
-      const finalBlob = shouldEnhance ? await processImageWithPreset(normBlob, preset) : normBlob;
-      zip.file(name, finalBlob);
-      done++;
-      setProgress(done + failed, total);
-      const notes = [note, shouldEnhance && 'enhanced'].filter(Boolean);
-      logLine(`✓ ${name}${notes.length ? ` (${notes.join(', ')})` : ''}`, 'ok');
-    } catch (e) {
-      failed++;
-      setProgress(done + failed, total);
-      logLine(`✗ ${name} — ${e.message}`, 'fail');
-    }
+  let done = 0, failed = 0;
+  for (const r of results) {
+    const name = uniqueName(fileName(r.f, r.ext));
+    if (r.error) { failed++; logLine(`✗ ${escapeHtml(name)} — ${escapeHtml(r.error)}`, 'fail'); continue; }
+    zip.file(name, r.blob);
+    done++;
+    if (r.warn) logLine(`⚠ ${escapeHtml(name)} — ${escapeHtml(r.warn)}`, 'fail');
+    else logLine(`✓ ${escapeHtml(name)}${r.notes.length ? ` (${escapeHtml(r.notes.join('; '))})` : ''}`, 'ok');
   }
 
   logLine(`Generating ZIP (${done} files)…`, 'info');
