@@ -4,6 +4,9 @@
 //   ACCESS_KEY                                 — password the tool sends instead of a shpat_ token
 //   SHOPIFY_SHOP                               — e.g. yourstore.myshopify.com
 //   ANTHROPIC_API_KEY                          — enables /prep (intent, tone, fit) and /intent (P vs RC only)
+// Bindings:
+//   READY_FILES                                — private R2 bucket of ready-made print files, served by /ready/<file>
+//                                                only to callers with ACCESS_KEY or a valid store token
 
 const CORS = {
   'Access-Control-Allow-Origin':  '*',
@@ -344,6 +347,32 @@ export default {
       } catch (e) {
         return json({ errors: e.message }, e.retryable ? 503 : 502);
       }
+    }
+
+    // ── READY-MADE PRINT FILES ──────────────────────────────────
+    // The bucket has no public address; files are only served here, to callers that pass the
+    // same check as /prep (ACCESS_KEY or a valid Admin token for SHOPIFY_SHOP).
+    if (url.pathname.startsWith('/ready/')) {
+      if (request.method !== 'GET') return json({ errors: 'GET only' }, 405);
+      if (!env.READY_FILES) return json({ errors: 'READY_FILES bucket is not bound to the Worker' }, 501);
+      const readyShop  = (url.searchParams.get('shop') || '').toLowerCase();
+      const readyToken = request.headers.get('X-Shopify-Token') || '';
+      if (!readyToken || !(await isValidStoreToken(env, readyShop, readyToken))) {
+        return json({ errors: 'Not authorised for this store' }, 403);
+      }
+      let key = '';
+      try { key = decodeURIComponent(url.pathname.slice('/ready/'.length)); } catch {}
+      if (!/^[a-z0-9][a-z0-9._\/-]*$/.test(key) || key.includes('..') || key.includes('//')) {
+        return json({ errors: 'Bad file name' }, 400);
+      }
+      const obj = await env.READY_FILES.get(key);
+      if (!obj) return json({ errors: `Not found: ${key}` }, 404);
+      const type = obj.httpMetadata?.contentType
+        || (key.endsWith('.json') ? 'application/json' : key.endsWith('.png') ? 'image/png' : 'application/octet-stream');
+      return new Response(obj.body, {
+        status: 200,
+        headers: { ...CORS, 'Content-Type': type, 'Cache-Control': 'private, max-age=300' },
+      });
     }
 
     // ── SHOPIFY PROXY ───────────────────────────────────────────
