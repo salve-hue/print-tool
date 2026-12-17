@@ -885,7 +885,8 @@ function fetchFile(url) {
 
 // manifest.json in the bucket maps each ready-made variant (by SKU, or by variant ID when an order
 // line has no SKU) to its artwork, e.g. "RGS-YUGIOH-01": "yugioh/24x14/red". The line's
-// Handedness and Learn to Play answers pick the file: yugioh/24x14/red-left-ltp.png
+// Handedness answer picks the file (yugioh/24x14/red-left.png); a Learn to Play order always gets
+// yugioh/24x14/black-right-ltp.png, the only Learn to Play file per game and size.
 let readyManifest = null;
 async function loadReadyManifest() {
   try {
@@ -908,7 +909,15 @@ function readyFileFor(li) {
   const hand = /left/i.test(answer(/hand/i)) ? 'left' : 'right';
   const ltpAnswer = answer(/learn\s*to\s*play|\bltp\b/i);
   const ltp = ltpAnswer !== '' && !/^(no|n|false|0|off|none|n\/a)$/i.test(ltpAnswer);
-  return `${READY_PREFIX}${base}-${hand}${ltp ? '-ltp' : ''}.png?shop=${encodeURIComponent(domain())}`;
+  const shop = `?shop=${encodeURIComponent(domain())}`;
+  if (ltp) {
+    // Learn to Play exists only as {game}/{size}/black-right-ltp.png, whatever color or hand was picked
+    // (Etsy can't limit the choice). Double Arsenal has no Learn to Play version: use Flesh and Blood's.
+    const [game, size] = base.split('/');
+    const ltpGame = game === 'flesh-and-blood-double-arsenal' ? 'flesh-and-blood' : game;
+    return `${READY_PREFIX}${ltpGame}/${size}/black-right-ltp.png${shop}`;
+  }
+  return `${READY_PREFIX}${base}-${hand}.png${shop}`;
 }
 
 // ── STATE ──────────────────────────────────────────────────────────
