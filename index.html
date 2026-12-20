@@ -875,6 +875,51 @@
 // ── PROXY ─────────────────────────────────────────────────────────
 const PROXY_URL = 'https://shopify-proxy.salve.workers.dev';
 
+// Ready-made print files live in a private R2 bucket that only the Worker can read. Requests
+// to it carry the access key; every other file URL (Playmat Studio, Shopify uploads) is public.
+const READY_PREFIX = `${PROXY_URL}/ready/`;
+function fetchFile(url) {
+  if (url.startsWith(READY_PREFIX)) return fetch(url, { headers: { 'X-Shopify-Token': token() } });
+  return fetch(url);
+}
+
+// manifest.json in the bucket maps each ready-made variant (by SKU, or by variant ID when an order
+// line has no SKU) to its artwork, e.g. "RGS-YUGIOH-01": "yugioh/24x14/red". The line's
+// Handedness answer picks the file (yugioh/24x14/red-left.png); a Learn to Play order always gets
+// yugioh/24x14/black-right-ltp.png, the only Learn to Play file per game and size.
+let readyManifest = null;
+async function loadReadyManifest() {
+  try {
+    const res = await fetchFile(`${READY_PREFIX}manifest.json?shop=${encodeURIComponent(domain())}`);
+    if (!res.ok) return null;
+    const m = await res.json();
+    const skus = {};
+    for (const [k, v] of Object.entries(m.skus || {})) skus[k.trim().toUpperCase()] = v;
+    return { skus, variants: m.variants || {} };
+  } catch { return null; }
+}
+
+function readyFileFor(li) {
+  if (!readyManifest) return null;
+  const base = readyManifest.skus[String(li.sku || '').trim().toUpperCase()]
+    || readyManifest.variants[String(li.variant_id || '')];
+  if (!base) return null;
+  const props = li.properties || [];
+  const answer = re => String(props.find(p => re.test(p.name || ''))?.value ?? '').trim();
+  const hand = /left/i.test(answer(/hand/i)) ? 'left' : 'right';
+  const ltpAnswer = answer(/learn\s*to\s*play|\bltp\b/i);
+  const ltp = ltpAnswer !== '' && !/^(no|n|false|0|off|none|n\/a)$/i.test(ltpAnswer);
+  const shop = `?shop=${encodeURIComponent(domain())}`;
+  if (ltp) {
+    // Learn to Play exists only as {game}/{size}/black-right-ltp.png, whatever color or hand was picked
+    // (Etsy can't limit the choice). Double Arsenal has no Learn to Play version: use Flesh and Blood's.
+    const [game, size] = base.split('/');
+    const ltpGame = game === 'flesh-and-blood-double-arsenal' ? 'flesh-and-blood' : game;
+    return `${READY_PREFIX}${ltpGame}/${size}/black-right-ltp.png${shop}`;
+  }
+  return `${READY_PREFIX}${base}-${hand}.png${shop}`;
+}
+
 // ── STATE ──────────────────────────────────────────────────────────
 let orders = [];
 let filteredOrders = [];
@@ -1040,6 +1085,7 @@ async function loadOrders() {
     return;
   }
 
+  readyManifest = await loadReadyManifest();
   orders = [];
   let unfulfilledCount = 0;
   for (const o of allOrders) {
@@ -1071,6 +1117,11 @@ async function loadOrders() {
         }
       }
 
+      // No uploaded artwork: a ready-made mat gets its print file from the private bucket
+      if (fileUrls.length === 0) {
+        const readyUrl = readyFileFor(li);
+        if (readyUrl) fileUrls.push(readyUrl);
+      }
       if (fileUrls.length === 0) continue;
 
       const suffix = deriveSuffix(li.variant_title || li.title || '', [
@@ -1212,7 +1263,7 @@ async function loadThumbnail(placeholder) {
   placeholder.classList.add('loading');
 
   try {
-    const res = await fetch(order.lineItems[0].fileUrl);
+    const res = await fetchFile(order.lineItems[0].fileUrl);
     if (!res.ok) throw new Error('fetch failed');
     const blob   = await res.blob();
     const objUrl = URL.createObjectURL(blob);
@@ -2141,7 +2192,7 @@ async function downloadSelected() {
     const who = `order ${escapeHtml(f.order)}${f.index ? ` ${escapeHtml(f.index.replace(/^-/, ''))}` : ''}`;
     let ext = 'jpg';
     try {
-      const res = await fetch(f.url);
+      const res = await fetchFile(f.url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const rawBlob = await res.blob();
       const norm = await heavy(() => normalizeImage(rawBlob, f.url));
