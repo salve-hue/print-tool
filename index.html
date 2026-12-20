@@ -999,27 +999,28 @@ function setStatus(msg, type) {
 
 // ── VARIANT → SUFFIX ──────────────────────────────────────────────
 // Edge (stitching) from text. Unstitched always wins, then explicit "clear/black stitched".
-// A bare "Black" or "Clear" only counts when it's a whole option on its own (e.g. variant "Black"
-// on 28x14 mats), so a mat colour like "Unstitched / Black" or "Cyber Black" isn't read as stitching.
-function edgeFrom(text, bareWordsOk) {
-  const t = String(text || '').toLowerCase();
-  if (!t.trim()) return null;
+// Mat colours never name a file: a bare "Black" or "Clear" only counts when it is the whole
+// stitching answer (the Stitching option, or the custom 28x14 mat's variant, which is only the edge).
+function edgeFrom(text, wholeAnswer) {
+  const t = String(text || '').toLowerCase().trim();
+  if (!t) return null;
   if (/\buns\b|unstitched|no stitch|not stitched/.test(t)) return 'UNS';
   if (/\bclr\b|clear[\s-]*stitch|stitch(?:ed|ing)?[\s-]*clear/.test(t)) return 'CLR';
   if (/\bblk\b|black[\s-]*stitch|stitch(?:ed|ing)?[\s-]*black/.test(t)) return 'BLK';
-  const parts = bareWordsOk ? [t.trim()] : t.split(/\s*[\/|,]\s*|\s+-\s*|-(?=[a-z])/);
-  if (parts.some(p => p.trim() === 'clear')) return 'CLR';
-  if (parts.some(p => p.trim() === 'black')) return 'BLK';
+  if (wholeAnswer && t === 'clear') return 'CLR';
+  if (wholeAnswer && t === 'black') return 'BLK';
   return null;
 }
 
 // stitching: values of the order's own Stitching / Edge Style options, which are trusted first.
-function deriveSuffix(variantTitle, options, stitching = []) {
+function deriveSuffix(variantTitle, options, stitching = [], edgeVariant = false) {
   const haystack = [variantTitle, ...(options || [])].join(' ').toLowerCase();
 
   let edge = null;
   for (const v of stitching) { edge = edgeFrom(v, true); if (edge) break; }
   if (!edge) for (const v of [variantTitle, ...(options || [])]) { edge = edgeFrom(v, false); if (edge) break; }
+  // Custom-artwork mats whose only variant option is the edge: variant "Black" / "Clear"
+  if (!edge && edgeVariant) edge = edgeFrom(variantTitle, true);
 
   let size = null;
   if (/28["”]?\s*x\s*16/.test(haystack))      size = 'EXP';
@@ -1118,9 +1119,10 @@ async function loadOrders() {
       }
 
       // No uploaded artwork: a ready-made mat gets its print file from the private bucket
+      let isReadyMade = false;
       if (fileUrls.length === 0) {
         const readyUrl = readyFileFor(li);
-        if (readyUrl) fileUrls.push(readyUrl);
+        if (readyUrl) { fileUrls.push(readyUrl); isReadyMade = true; }
       }
       if (fileUrls.length === 0) continue;
 
@@ -1130,7 +1132,8 @@ async function loadOrders() {
         (li.properties || []).find(p => p.name === 'Stitching')?.value,
         (li.properties || []).find(p => p.name === 'Finish')?.value,
         li.title, // carries the size when the variant is only the edge, e.g. 'Custom 28" x 14" Playmat' / 'Black'
-      ], (li.properties || []).filter(p => /^(stitching|edge style|edge|edging)$/i.test((p.name || '').trim())).map(p => String(p.value || '')));
+      ], (li.properties || []).filter(p => /^(stitching|edge style|edge|edging)$/i.test((p.name || '').trim())).map(p => String(p.value || '')),
+        !isReadyMade && !/\//.test(li.variant_title || ''));
 
       const variantTitle = li.variant_title || li.title || '';
       const dblHaystack = [variantTitle, ...(li.properties || []).map(p => String(p.value || ''))].join(' ').toLowerCase();
