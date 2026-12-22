@@ -899,6 +899,7 @@ async function loadReadyManifest() {
   } catch { return null; }
 }
 
+// Returns { url, note } or null. note explains a choice the operator should know about.
 function readyFileFor(li) {
   if (!readyManifest) return null;
   const base = readyManifest.skus[String(li.sku || '').trim().toUpperCase()]
@@ -910,14 +911,19 @@ function readyFileFor(li) {
   const ltpAnswer = answer(/learn\s*to\s*play|\bltp\b/i);
   const ltp = ltpAnswer !== '' && !/^(no|n|false|0|off|none|n\/a)$/i.test(ltpAnswer);
   const shop = `?shop=${encodeURIComponent(domain())}`;
-  if (ltp) {
-    // Learn to Play exists only as {game}/{size}/black-right-ltp.png, whatever color or hand was picked
-    // (Etsy can't limit the choice). Double Arsenal has no Learn to Play version: use Flesh and Blood's.
-    const [game, size] = base.split('/');
+  const [game, size] = base.split('/');
+  const color = (base.split('/').pop() || answer(/^colou?r$/i)).toLowerCase();
+  // Learn to Play exists only as {game}/{size}/black-right-ltp.png. Etsy can't stop a customer ticking
+  // it on another colour, so it only applies to black mats; any other colour gets its own artwork.
+  // Double Arsenal has no Learn to Play version: use Flesh and Blood's.
+  if (ltp && color === 'black') {
     const ltpGame = game === 'flesh-and-blood-double-arsenal' ? 'flesh-and-blood' : game;
-    return `${READY_PREFIX}${ltpGame}/${size}/black-right-ltp.png${shop}`;
+    return { url: `${READY_PREFIX}${ltpGame}/${size}/black-right-ltp.png${shop}` };
   }
-  return `${READY_PREFIX}${base}-${hand}.png${shop}`;
+  return {
+    url: `${READY_PREFIX}${base}-${hand}.png${shop}`,
+    note: ltp ? `Learn to Play was ticked but only comes in black, so this ${color} mat uses its normal artwork` : null,
+  };
 }
 
 // ── STATE ──────────────────────────────────────────────────────────
@@ -1119,10 +1125,10 @@ async function loadOrders() {
       }
 
       // No uploaded artwork: a ready-made mat gets its print file from the private bucket
-      let isReadyMade = false;
+      let isReadyMade = false, readyNote = null;
       if (fileUrls.length === 0) {
-        const readyUrl = readyFileFor(li);
-        if (readyUrl) { fileUrls.push(readyUrl); isReadyMade = true; }
+        const ready = readyFileFor(li);
+        if (ready) { fileUrls.push(ready.url); isReadyMade = true; readyNote = ready.note; }
       }
       if (fileUrls.length === 0) continue;
 
@@ -1147,7 +1153,7 @@ async function loadOrders() {
       }
       const mat = parseMatSize([li.title, li.variant_title, props.find(p => /^size$/i.test(p.name || ''))?.value], suffix);
       fileUrls.forEach((fileUrl, urlIdx) => {
-        lineItems.push({ fileUrl, thumbUrl, lineKey: isDbl ? `${o.id}:${li.id}` : `${o.id}:${li.id}:${urlIdx}`, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty, mat });
+        lineItems.push({ fileUrl, thumbUrl, lineKey: isDbl ? `${o.id}:${li.id}` : `${o.id}:${li.id}:${urlIdx}`, suffix, variantTitle, isDbl, dblIdx: urlIdx + 1, qty, mat, note: readyNote });
       });
     }
     if (lineItems.length === 0) continue;
@@ -2132,7 +2138,7 @@ async function downloadSelected() {
         suffixCounters[li.suffix] = (suffixCounters[li.suffix] || 0) + 1;
         index = `-${suffixCounters[li.suffix]}`;
       }
-      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, mat: li.mat, url: li.fileUrl, order: o.number, orderId: o.id });
+      fileList.push({ base: `${o.number}-${li.suffix}`, index, qty: li.qty, mat: li.mat, note: li.note, url: li.fileUrl, order: o.number, orderId: o.id });
     });
   }
 
@@ -2205,7 +2211,7 @@ async function downloadSelected() {
         results[idx] = { f, ext, blob, warn: `couldn't convert ${norm.convertFailed}, saved original` };
         return;
       }
-      const notes = [norm.note];
+      const notes = [f.note, norm.note];
 
       if (prep.route !== 'off') {
         const m   = await heavy(() => measureImage(blob));
