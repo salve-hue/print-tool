@@ -2305,19 +2305,31 @@ async function downloadSelected() {
   };
   // Parts are joined with underscores so they read apart, even when an order number has hyphens:
   // ET2316_EXT_CLR_P_1_DBL1_x2.jpg
-  const fileName = (f, ext) => [f.base, ...f.suffix.split('-'), f.intent, ...f.index.split('-'), f.qty > 1 && `x${f.qty}`]
+  // With a quantity over 1, each copy gets its own file numbered 1of3, 2of3, 3of3 so the count is easy to check.
+  const fileName = (f, ext, copy) => [f.base, ...f.suffix.split('-'), f.intent, ...f.index.split('-'), f.qty > 1 && `${copy || 1}of${f.qty}`]
     .filter(Boolean).join('_') + `.${ext}`;
 
   const zip = new JSZip();
   let done = 0, failed = 0;
+  let copiesAdded = 0;
   for (const r of results) {
-    const name = uniqueName(fileName(r.f, r.ext));
+    const name = uniqueName(fileName(r.f, r.ext, 1));
     if (r.error) { failed++; logLine(`✗ ${escapeHtml(name)} — ${escapeHtml(r.error)}`, 'fail'); continue; }
     zip.file(name, r.blob);
     done++;
-    if (r.warn) logLine(`⚠ ${escapeHtml(name)} — ${escapeHtml(r.warn)}`, 'fail');
-    else logLine(`✓ ${escapeHtml(name)}${r.notes.length ? ` (${escapeHtml(r.notes.join('; '))})` : ''}`, 'ok');
+    // Extra copies share the same processed image, so fixes are made once and every copy matches
+    const copyNames = [];
+    for (let c = 2; c <= r.f.qty; c++) {
+      const copyName = uniqueName(fileName(r.f, r.ext, c));
+      zip.file(copyName, r.blob);
+      copyNames.push(copyName);
+      copiesAdded++;
+    }
+    const extra = copyNames.length ? ` + ${copyNames.length} cop${copyNames.length === 1 ? 'y' : 'ies'} (to ${r.f.qty}of${r.f.qty})` : '';
+    if (r.warn) logLine(`⚠ ${escapeHtml(name)}${extra} — ${escapeHtml(r.warn)}`, 'fail');
+    else logLine(`✓ ${escapeHtml(name)}${extra}${r.notes.length ? ` (${escapeHtml(r.notes.join('; '))})` : ''}`, 'ok');
   }
+  done += copiesAdded;
 
   logLine(`Generating ZIP (${done} files)…`, 'info');
 
