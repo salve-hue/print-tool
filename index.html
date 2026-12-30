@@ -1177,8 +1177,22 @@ async function loadOrders() {
     }
     if (lineItems.length === 0) continue;
     orders.push({ id: o.id, number: displayOrderNumber, shopifyNumber: market ? o.order_number : null,
-      channel: market ? market[1].toUpperCase() : null, date: new Date(o.created_at), lineItems });
+      channel: market ? market[1].toUpperCase() : null, fullNumber: market ? market[2] : null,
+      date: new Date(o.created_at), lineItems });
   }
+
+  // Marketplace orders get a short name: channel code + last 4 digits (ETSY-4288742316 → ET2316,
+  // EBAY-11-15614-90780 → EB0780). The letters keep them apart from store orders. If two loaded orders
+  // would share a short name, both keep their full number so their files can't clash.
+  const CHANNEL_CODES = { ETSY: 'ET', EBAY: 'EB', AMAZON: 'AZ', TIKTOK: 'TT', WALMART: 'WM' };
+  for (const o of orders) {
+    if (!o.fullNumber) continue;
+    const digits = o.fullNumber.replace(/\D/g, '');
+    o.shortNumber = digits.length >= 4 ? `${CHANNEL_CODES[o.channel] || o.channel.slice(0, 2)}${digits.slice(-4)}` : null;
+  }
+  const shortCount = {};
+  orders.forEach(o => { if (o.shortNumber) shortCount[o.shortNumber] = (shortCount[o.shortNumber] || 0) + 1; });
+  orders.forEach(o => { if (o.shortNumber && shortCount[o.shortNumber] === 1) o.number = o.shortNumber; });
 
   orders.sort((a, b) => b.date - a.date);
 
@@ -1258,7 +1272,7 @@ function renderOrders() {
         <div class="thumb-cell" onclick="event.stopPropagation();">
           <div class="thumb-placeholder" data-order-id="${o.id}">· · ·</div>
         </div>
-        <div class="order-num">#${o.number}${o.shopifyNumber ? `<span class="order-sub">${escapeHtml(o.channel)} · Shopify #${o.shopifyNumber}</span>` : ''}</div>
+        <div class="order-num">${o.channel ? escapeHtml(o.number) : `#${o.number}`}${o.shopifyNumber ? `<span class="order-sub">${escapeHtml(o.channel)} ${escapeHtml(o.fullNumber)} · Shopify #${o.shopifyNumber}</span>` : ''}</div>
         <div class="order-date">${fmt(o.date)}</div>
         <div class="order-files">${chipsHtml}</div>
         <div class="file-count">${o.lineItems.length}</div>
