@@ -335,6 +335,14 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--accent);
+    overflow-wrap: anywhere;
+  }
+  .order-sub {
+    display: block;
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--text-sec);
+    margin-top: 2px;
   }
 
   .order-date {
@@ -1153,7 +1161,8 @@ async function loadOrders() {
       });
     }
     if (lineItems.length === 0) continue;
-    orders.push({ id: o.id, number: displayOrderNumber, date: new Date(o.created_at), lineItems });
+    orders.push({ id: o.id, number: displayOrderNumber, shopifyNumber: market ? o.order_number : null,
+      channel: market ? market[1].toUpperCase() : null, date: new Date(o.created_at), lineItems });
   }
 
   orders.sort((a, b) => b.date - a.date);
@@ -1234,7 +1243,7 @@ function renderOrders() {
         <div class="thumb-cell" onclick="event.stopPropagation();">
           <div class="thumb-placeholder" data-order-id="${o.id}">· · ·</div>
         </div>
-        <div class="order-num">#${o.number}</div>
+        <div class="order-num">#${o.number}${o.shopifyNumber ? `<span class="order-sub">${escapeHtml(o.channel)} · Shopify #${o.shopifyNumber}</span>` : ''}</div>
         <div class="order-date">${fmt(o.date)}</div>
         <div class="order-files">${chipsHtml}</div>
         <div class="file-count">${o.lineItems.length}</div>
