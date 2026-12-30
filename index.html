@@ -1094,8 +1094,10 @@ async function loadOrders() {
     if (fs === 'fulfilled' || fs === 'partial') continue;
     unfulfilledCount++;
 
-    const isEtsy = (o.name || '').toUpperCase().startsWith('ETSY-');
-    const displayOrderNumber = isEtsy ? o.name.replace(/^ETSY-/i, '') : o.order_number;
+    // Marketplace orders (ETSY-4288742316, EBAY-11-15614-90780, …) are shown and named by the
+    // marketplace's own number, not Shopify's internal order number. Store orders (#RGS-8815) keep theirs.
+    const market = String(o.name || '').match(/^(?!#)([A-Za-z]+)-(\S+)$/);
+    const displayOrderNumber = market ? market[2] : o.order_number;
 
     const lineItems = [];
     for (const li of (o.line_items || [])) {
