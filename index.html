@@ -1030,9 +1030,13 @@ function deriveSuffix(variantTitle, options, stitching = [], edgeVariant = false
   // Custom-artwork mats whose only variant option is the edge: variant "Black" / "Clear"
   if (!edge && edgeVariant) edge = edgeFrom(variantTitle, true);
 
+  // Size: 28x16 = EXP, 28x14 = EXT, standard 24x14 has no label, any other size is written out
+  // (24x24 → 2424, 36x16 → 3616, 31.5x31.5 → 315315) so the file name says which blank to grab.
   let size = null;
+  const dims = parseMatSize([variantTitle, ...(options || [])], '');
   if (/28["”]?\s*x\s*16/.test(haystack))      size = 'EXP';
   else if (/28["”]?\s*x\s*14/.test(haystack)) size = 'EXT';
+  else if (dims && !(dims.w === 24 && dims.h === 14)) size = `${dims.w}${dims.h}`.replace(/\./g, '');
 
   if (size) return edge ? `${size}-${edge}` : size;
   if (/\bref\b|reflective/.test(haystack)) return 'REF';
@@ -1141,6 +1145,7 @@ async function loadOrders() {
         (li.properties || []).find(p => p.name === 'Edge Style')?.value,
         (li.properties || []).find(p => p.name === 'Stitching')?.value,
         (li.properties || []).find(p => p.name === 'Finish')?.value,
+        (li.properties || []).find(p => /^size$/i.test((p.name || '').trim()))?.value,
         li.title, // carries the size when the variant is only the edge, e.g. 'Custom 28" x 14" Playmat' / 'Black'
       ], (li.properties || []).filter(p => /^(stitching|edge style|edge|edging)$/i.test((p.name || '').trim())).map(p => String(p.value || '')),
         !isReadyMade && !/\//.test(li.variant_title || ''));
