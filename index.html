@@ -1141,7 +1141,7 @@ async function loadOrders() {
       }
       if (fileUrls.length === 0) continue;
 
-      const suffix = deriveSuffix(li.variant_title || li.title || '', [
+      let suffix = deriveSuffix(li.variant_title || li.title || '', [
         li.variant_title,
         (li.properties || []).find(p => p.name === 'Edge Style')?.value,
         (li.properties || []).find(p => p.name === 'Stitching')?.value,
@@ -1151,6 +1151,15 @@ async function loadOrders() {
       ], (li.properties || []).filter(p => /^(stitching|edge style|edge|edging)$/i.test((p.name || '').trim())).map(p => String(p.value || '')),
         !isReadyMade && !/\//.test(li.variant_title || ''));
 
+      // Deck boxes: DKBX plus the box colour code from the SKU (RGS-CUSDECKBOX-BKRD → DKBX-BKRD),
+      // or built from the colour names (Black/Red → BKRD) when there's no SKU.
+      if (/deck\s*box/i.test(li.title || '')) {
+        const fromSku = (String(li.sku || '').match(/DECKBOX-([A-Z0-9]+)$/i) || [])[1];
+        const short = { black: 'BK', gray: 'GY', grey: 'GY', blue: 'BL', yellow: 'YL', white: 'WH', green: 'GN', red: 'RD', mint: 'MT', pink: 'PK', purple: 'PR', orange: 'OR' };
+        const fromName = String(li.variant_title || '').split(/[\/\s]+/).map(w => short[w.toLowerCase()] || '').join('');
+        const code = (fromSku || fromName).toUpperCase();
+        suffix = code ? `DKBX-${code}` : 'DKBX';
+      }
       const variantTitle = li.variant_title || li.title || '';
       const dblHaystack = [variantTitle, ...(li.properties || []).map(p => String(p.value || ''))].join(' ').toLowerCase();
       const isDbl = fileUrls.length > 1 && /\bdbl\b|double[- ]?sided|double/i.test(dblHaystack);
